@@ -27,6 +27,7 @@
 #include <transport/PeerMessageCounter.h>
 #include <transport/Session.h>
 #include <transport/raw/PeerAddress.h>
+#include <transport/raw/WiFiPAFSessionTimeout.h>
 
 namespace chip {
 namespace Transport {
@@ -102,6 +103,8 @@ public:
             return System::Clock::Seconds16(30);
         case Transport::Type::kBle:
             return System::Clock::Milliseconds32(BTP_ACK_TIMEOUT_MS);
+        case Transport::Type::kWiFiPAF:
+            return GetWiFiPAFSessionAckTimeout();
         default:
             break;
         }
@@ -124,6 +127,8 @@ public:
             return System::Clock::Seconds16(30);
         case Transport::Type::kBle:
             return System::Clock::Milliseconds32(BTP_ACK_TIMEOUT_MS);
+        case Transport::Type::kWiFiPAF:
+            return GetWiFiPAFSessionAckTimeout();
         default:
             break;
         }

@@ -91,6 +91,9 @@ CHIP_ERROR WiFiPAFTP::Init(void * an_app_state, bool expect_first_ack)
     mTxPacketCount         = 0;
     mTxNewestUnackedSeqNum = 0;
     mTxOldestUnackedSeqNum = 0;
+    mProtoVersion          = 4;
+    // A Commissioner's handshake response implies sequence number 0, received in order.
+    mHasRxInOrder = !expect_first_ack;
 
     if (expect_first_ack)
     {
@@ -164,6 +167,31 @@ bool WiFiPAFTP::IsValidAck(SequenceNumber_t ack_num) const
     return (ack_num <= mTxNewestUnackedSeqNum || ack_num >= mTxOldestUnackedSeqNum);
 }
 
+WiFiPAFTP::AckClass WiFiPAFTP::ClassifyAck(SequenceNumber_t ack_num, SequenceNumber_t windowSize) const
+{
+    if (IsValidAck(ack_num))
+    {
+        return AckClass::kValid;
+    }
+    SequenceNumber_t reference = mExpectingAck ? mTxOldestUnackedSeqNum : mTxNextSeqNum;
+    SequenceNumber_t behind    = OffsetSeqNum(reference, ack_num);
+    if (behind >= 1 && behind <= windowSize)
+    {
+        return AckClass::kStale;
+    }
+    return AckClass::kInvalid;
+}
+
+SequenceNumber_t WiFiPAFTP::TakeAckValue()
+{
+    if (!IsV5())
+    {
+        return GetAndRecordRxAckSeqNum();
+    }
+    RecordAckSent();
+    return GetLastRxInOrderSeqNum();
+}
+
 CHIP_ERROR WiFiPAFTP::HandleAckReceived(SequenceNumber_t ack_num)
 {
     ChipLogDebugWiFiPAFTP(WiFiPAF, "entered HandleAckReceived, ack_num = %u", ack_num);
@@ -203,7 +231,7 @@ CHIP_ERROR WiFiPAFTP::EncodeStandAloneAck(const PacketBufferHandle & data)
     characteristic[0] = static_cast<uint8_t>(HeaderFlags::kFragmentAck);
 
     // Acknowledge most recently received sequence number.
-    characteristic[1] = GetAndRecordRxAckSeqNum();
+    characteristic[1] = TakeAckValue();
     ChipLogDebugWiFiPAFTP(WiFiPAF, "===> encoded stand-alone ack = %u", characteristic[1]);
 
     // Include sequence number for stand-alone ack itself.
@@ -254,7 +282,8 @@ CHIP_ERROR WiFiPAFTP::HandleCharacteristicReceived(System::PacketBufferHandle &&
             err = reader.Read8(&receivedAck).StatusCode();
             SuccessOrExit(err);
 
-            err = HandleAckReceived(receivedAck);
+            // Version 5: the endpoint applies the ack of every packet before classifying it.
+            err = IsV5() ? CHIP_NO_ERROR : HandleAckReceived(receivedAck);
             // Multiple-ACK
             if (err != CHIP_NO_ERROR)
             {
@@ -276,7 +305,7 @@ CHIP_ERROR WiFiPAFTP::HandleCharacteristicReceived(System::PacketBufferHandle &&
                               mRxState);
         mRxSeqHist[mRxSeqHistId] = mRxNewestUnackedSeqNum;
         mRxSeqHistId             = (mRxSeqHistId + 1) % CHIP_PAFTP_RXHIST_SIZE;
-        if (mRxNewestUnackedSeqNum < mRxNextSeqNum)
+        if (!IsV5() && mRxNewestUnackedSeqNum < mRxNextSeqNum)
         {
             // Drop the duplicated rx-pkt
             ChipLogError(WiFiPAF, "Drop the duplicated rx pkt!");
@@ -288,6 +317,7 @@ CHIP_ERROR WiFiPAFTP::HandleCharacteristicReceived(System::PacketBufferHandle &&
 
         // Increment next expected rx sequence number.
         mRxNextSeqNum = IncSeqNum(mRxNextSeqNum);
+        mHasRxInOrder = true;
 
         // If fragment was stand-alone ack, we're done here; no payload for message reassembler.
         if (!DidReceiveData(rx_flags))
@@ -430,7 +460,12 @@ bool WiFiPAFTP::HandleCharacteristicSend(System::PacketBufferHandle data, bool s
     uint8_t * characteristic;
     mTxCharCount++;
 
-    if (send_ack && !HasUnackedData())
+    // Version 5: once anything has been received in order, every new packet carries the Ack Number field.
+    if (IsV5())
+    {
+        send_ack = mHasRxInOrder;
+    }
+    else if (send_ack && !HasUnackedData())
     {
         ChipLogError(Inet, "HandleCharacteristicSend: send_ack true, but nothing to acknowledge.");
         return false;
@@ -476,7 +511,7 @@ bool WiFiPAFTP::HandleCharacteristicSend(System::PacketBufferHandle data, bool s
         if (send_ack)
         {
             headerFlags.Set(HeaderFlags::kFragmentAck);
-            characteristic[cursor++] = GetAndRecordRxAckSeqNum();
+            characteristic[cursor++] = TakeAckValue();
             ChipLogDebugWiFiPAFTP(WiFiPAF, "===> encoded piggybacked ack, ack_num = %u", characteristic[cursor - 1]);
         }
 
@@ -524,7 +559,7 @@ bool WiFiPAFTP::HandleCharacteristicSend(System::PacketBufferHandle data, bool s
         if (send_ack)
         {
             headerFlags.Set(HeaderFlags::kFragmentAck);
-            characteristic[cursor++] = GetAndRecordRxAckSeqNum();
+            characteristic[cursor++] = TakeAckValue();
             ChipLogDebugWiFiPAFTP(WiFiPAF, "===> encoded piggybacked ack, ack_num = %u", characteristic[cursor - 1]);
         }
 

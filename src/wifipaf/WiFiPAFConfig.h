@@ -145,6 +145,37 @@ static_assert(
 #endif // PAFTP_CONN_IDLE_TIMEOUT_MS
 
 /*
+ * PAFTP version 5 constants (spec PR #13765, provisional) and prototype-only constants for version 6.
+ */
+#ifndef PAFTP_ACK_TIMEOUT_V5_MS
+#define PAFTP_ACK_TIMEOUT_V5_MS 30000
+#endif
+#ifndef PAFTP_SEND_ACK_TIMEOUT_V5_MS
+#define PAFTP_SEND_ACK_TIMEOUT_V5_MS 2000
+#endif
+// Version 5 and later: the largest window a session may use, so that a retransmitted packet can be told apart
+// from a new one.
+#define PAFTP_V5_MAX_WINDOW_SIZE 127
+static_assert(PAF_MAX_RECEIVE_WINDOW_SIZE <= PAFTP_V5_MAX_WINDOW_SIZE, "PAF_MAX_RECEIVE_WINDOW_SIZE too large for PAFTP version 5");
+// The retransmission interval before the random factor (1.0 to 1.25) is applied.
+#ifndef PAFTP_RETRANS_INTERVAL_MS
+#define PAFTP_RETRANS_INTERVAL_MS 3000
+#endif
+#ifndef PAFTP_HANDSHAKE_RETRANS_INTERVAL_MS
+#define PAFTP_HANDSHAKE_RETRANS_INTERVAL_MS 1000
+#endif
+#ifndef PAFTP_TRIGGERED_RETRANS_INTERVAL_MS
+#define PAFTP_TRIGGERED_RETRANS_INTERVAL_MS 500
+#endif
+// Version 6 (prototype): retransmission interval and the wait for a piggyback before an immediate ack.
+#ifndef PAFTP_FREE_ACK_RETRANS_INTERVAL_MS
+#define PAFTP_FREE_ACK_RETRANS_INTERVAL_MS 1000
+#endif
+#ifndef PAFTP_FREE_ACK_PIGGYBACK_WAIT_MS
+#define PAFTP_FREE_ACK_PIGGYBACK_WAIT_MS 20
+#endif
+
+/*
  * Ref: [4.748] Supported Maximum Service Specific Info Length
  */
 #define CHIP_PAF_DEFAULT_MTU 350

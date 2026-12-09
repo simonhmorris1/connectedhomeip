@@ -26,7 +26,11 @@
 #include "WiFiPAFConfig.h"
 #include "WiFiPAFEndPoint.h"
 #include "WiFiPAFError.h"
+#include <cstdlib>
+#include <cstring>
 #include <lib/core/CHIPEncoding.h>
+#include <lib/support/TypeTraits.h>
+#include <lib/support/logging/CHIPLogging.h>
 
 #undef CHIP_WIFIPAF_LAYER_DEBUG_LOGGING_ENABLED
 // Magic values expected in first 2 bytes of valid PAF transport capabilities request or response:
@@ -237,6 +241,8 @@ CHIP_ERROR WiFiPAFLayer::Init(chip::System::Layer * systemLayer)
     mSystemLayer = systemLayer;
     memset(&sWiFiPAFEndPointPool, 0, sizeof(sWiFiPAFEndPointPool));
     ChipLogProgress(WiFiPAF, "WiFiPAF: WiFiPAFLayer::Init()");
+    (void) GetProtoMode();
+    (void) GetFault();
     return CHIP_NO_ERROR;
 }
 
@@ -299,11 +305,87 @@ void WiFiPAFLayer::DrivePendingSends()
     }
 }
 
+namespace {
+bool sFaultSet                      = false;
+WiFiPAFLayer::PaftpFault sFault     = WiFiPAFLayer::PaftpFault::kNone;
+bool sFaultUsed                     = false;
+bool sDropNextRxAfterConnectNetwork = false;
+
+// True, once per process, for the received packet the configured fault drops.
+bool TakeFaultDrop(WiFiPafRole role, const System::PacketBufferHandle & msg)
+{
+    if (sFaultUsed || role != kWiFiPafRole_Publisher || msg.IsNull() || msg->DataLength() == 0)
+    {
+        return false;
+    }
+    const bool isHandshake = BitFlags<WiFiPAFTP::HeaderFlags>(msg->Start()[0]).Has(WiFiPAFTP::HeaderFlags::kHankshake);
+    switch (WiFiPAFLayer::GetFault())
+    {
+    case WiFiPAFLayer::PaftpFault::kDropFirstHandshakeRequest:
+        sFaultUsed = isHandshake;
+        break;
+    case WiFiPAFLayer::PaftpFault::kDropFirstPacketAfterConnectNetwork:
+        // Only a packet of the session that carried ConnectNetwork, never the handshake of a later session.
+        sFaultUsed = sDropNextRxAfterConnectNetwork && !isHandshake;
+        break;
+    case WiFiPAFLayer::PaftpFault::kNone:
+        break;
+    }
+    return sFaultUsed;
+}
+} // namespace
+
+WiFiPAFLayer::PaftpFault WiFiPAFLayer::GetFault()
+{
+    if (!sFaultSet)
+    {
+        sFaultSet              = true;
+        const char * faultText = getenv("CHIP_PAFTP_FAULT");
+        if (faultText != nullptr && strcmp(faultText, "hsreq") == 0)
+        {
+            sFault = PaftpFault::kDropFirstHandshakeRequest;
+        }
+        else if (faultText != nullptr && strcmp(faultText, "connect") == 0)
+        {
+            sFault = PaftpFault::kDropFirstPacketAfterConnectNetwork;
+        }
+        else if (faultText != nullptr)
+        {
+            ChipLogError(WiFiPAF, "PAFTP prototype: ignoring CHIP_PAFTP_FAULT=%s", faultText);
+        }
+        ChipLogProgress(WiFiPAF, "PAFTP prototype: fault injection %u", to_underlying(sFault));
+    }
+    return sFault;
+}
+
+void WiFiPAFLayer::SetFault(PaftpFault fault)
+{
+    sFaultSet                      = true;
+    sFault                         = fault;
+    sFaultUsed                     = false;
+    sDropNextRxAfterConnectNetwork = false;
+}
+
+void WiFiPAFLayer::OnConnectNetworkStarted()
+{
+    if (GetFault() == PaftpFault::kDropFirstPacketAfterConnectNetwork && !sFaultUsed)
+    {
+        ChipLogProgress(WiFiPAF, "PAFTP fault injection: dropping the next packet received");
+        sDropNextRxAfterConnectNetwork = true;
+    }
+}
+
 bool WiFiPAFLayer::OnWiFiPAFMessageReceived(WiFiPAFSession & RxInfo, System::PacketBufferHandle && msg)
 {
     WiFiPAFEndPoint * endPoint = sWiFiPAFEndPointPool.Find(reinterpret_cast<WIFIPAF_CONNECTION_OBJECT>(&RxInfo));
     VerifyOrReturnError(endPoint != nullptr, false, ChipLogDetail(WiFiPAF, "No endpoint for received indication"));
-    RxInfo.role    = endPoint->mSessionInfo.role;
+    RxInfo.role = endPoint->mSessionInfo.role;
+    if (TakeFaultDrop(endPoint->mSessionInfo.role, msg))
+    {
+        ChipLogProgress(WiFiPAF, "PAFTP fault injection: dropped rx flags=0x%02x len=%u", msg->Start()[0],
+                        static_cast<unsigned>(msg->DataLength()));
+        return true;
+    }
     CHIP_ERROR err = endPoint->Receive(std::move(msg));
     VerifyOrReturnError(err == CHIP_NO_ERROR, false,
                         ChipLogError(WiFiPAF, "Receive failed, err = %" CHIP_ERROR_FORMAT, err.Format()));
@@ -428,8 +510,7 @@ WiFiPAFLayer::GetHighestSupportedProtocolVersion(const PAFTransportCapabilitiesR
         uint8_t version = reqMsg.mSupportedProtocolVersions[(i / 2)];
         version         = static_cast<uint8_t>((version >> shift_width) & 0x0F); // Grab just the nibble we want.
 
-        if ((version >= CHIP_PAF_TRANSPORT_PROTOCOL_MIN_SUPPORTED_VERSION) &&
-            (version <= CHIP_PAF_TRANSPORT_PROTOCOL_MAX_SUPPORTED_VERSION) && (version > retVersion))
+        if (IsSupportedProtocolVersion(version) && (version > retVersion))
         {
             retVersion = static_cast<WiFiPAFTransportProtocolVersion>(version);
         }
@@ -440,6 +521,71 @@ WiFiPAFLayer::GetHighestSupportedProtocolVersion(const PAFTransportCapabilitiesR
     }
 
     return retVersion;
+}
+
+namespace {
+bool sProtoModeSet        = false;
+PaftpProtoMode sProtoMode = PaftpProtoMode::kV4;
+} // namespace
+
+PaftpProtoMode WiFiPAFLayer::GetProtoMode()
+{
+    if (!sProtoModeSet)
+    {
+        sProtoModeSet         = true;
+        const char * modeText = getenv("CHIP_PAFTP_PROTO_MODE");
+        // Mode 3 (free acks) is accepted once it is built; until then a run labelled mode 3 would measure mode 2.
+        if (modeText != nullptr && modeText[0] >= '0' && modeText[0] <= '2' && modeText[1] == '\0')
+        {
+            sProtoMode = static_cast<PaftpProtoMode>(modeText[0] - '0');
+        }
+        else if (modeText != nullptr)
+        {
+            ChipLogError(WiFiPAF, "PAFTP prototype: ignoring CHIP_PAFTP_PROTO_MODE=%s, using mode 0", modeText);
+        }
+        ChipLogProgress(WiFiPAF, "PAFTP prototype: protocol mode %u", to_underlying(sProtoMode));
+    }
+    return sProtoMode;
+}
+
+void WiFiPAFLayer::SetProtoMode(PaftpProtoMode mode)
+{
+    sProtoModeSet = true;
+    sProtoMode    = mode;
+}
+
+size_t WiFiPAFLayer::GetSupportedProtocolVersions(uint8_t (&versions)[kMaxPaftpModeVersions])
+{
+    switch (GetProtoMode())
+    {
+    case PaftpProtoMode::kV5Timer:
+    case PaftpProtoMode::kV5Triggered:
+        versions[0] = kWiFiPAFTransportProtocolVersion_V5;
+        versions[1] = kWiFiPAFTransportProtocolVersion_V1;
+        return 2;
+    case PaftpProtoMode::kFreeAck:
+        versions[0] = kWiFiPAFTransportProtocolVersion_V6FreeAck;
+        versions[1] = kWiFiPAFTransportProtocolVersion_V1;
+        return 2;
+    case PaftpProtoMode::kV4:
+    default:
+        versions[0] = kWiFiPAFTransportProtocolVersion_V1;
+        return 1;
+    }
+}
+
+bool WiFiPAFLayer::IsSupportedProtocolVersion(uint8_t version)
+{
+    uint8_t versions[kMaxPaftpModeVersions];
+    const size_t count = GetSupportedProtocolVersions(versions);
+    for (size_t i = 0; i < count; i++)
+    {
+        if (versions[i] == version)
+        {
+            return true;
+        }
+    }
+    return false;
 }
 
 inline constexpr uint8_t kInvalidActiveWiFiPafSessionId = UINT8_MAX;

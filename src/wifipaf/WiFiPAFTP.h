@@ -95,8 +95,39 @@ public:
     static const uint16_t sMaxFragmentSize;
     static const uint16_t sMinFragmentSize;
 
+    /// How a received Ack Number relates to the packets this peer has sent.
+    enum class AckClass : uint8_t
+    {
+        kValid,   ///< Acknowledges one or more unacknowledged packets.
+        kStale,   ///< Version 5: precedes the oldest unacknowledged packet by 1 to the window size; ignored.
+        kInvalid, ///< Neither; the session closes.
+    };
+
     // Public functions:
     CHIP_ERROR Init(void * an_app_state, bool expect_first_ack);
+
+    /// Sets the negotiated PAFTP protocol version. Version 4 behaviour is the default.
+    void SetProtocolVersion(uint8_t version) { mProtoVersion = version; }
+    uint8_t GetProtocolVersion() const { return mProtoVersion; }
+    /// True when version 5 rules apply (version 5, and the prototype's version 6).
+    bool IsV5() const { return mProtoVersion >= 5; }
+    /// True for the prototype's version 6: unnumbered stand-alone acks.
+    bool IsFreeAck() const { return mProtoVersion == 6; }
+    /// Version 5: true once a packet bearing or implying a sequence number has been received in order,
+    /// from when on every new packet carries the Ack Number field.
+    bool HasRxInOrder() const { return mHasRxInOrder; }
+    /// The Ack Number a packet sent now carries in version 5: the last sequence number received in order.
+    SequenceNumber_t GetLastRxInOrderSeqNum() const { return static_cast<SequenceNumber_t>(mRxNextSeqNum - 1); }
+    /// Records that the pending acknowledgement has been sent, as part of a retransmitted packet.
+    void RecordAckSent() { mRxOldestUnackedSeqNum = mRxNewestUnackedSeqNum = mRxNextSeqNum; }
+
+    /// Classifies a received Ack Number against the packets sent. @p windowSize is the negotiated maximum window size.
+    AckClass ClassifyAck(SequenceNumber_t ack_num, SequenceNumber_t windowSize) const;
+    /// Applies a valid ack. Version 5 applies acks here, before the packet's sequence number is classified.
+    CHIP_ERROR ApplyAck(SequenceNumber_t ack_num) { return HandleAckReceived(ack_num); }
+    /// Oldest sequence number sent and not yet acknowledged; meaningful only while ExpectingAck().
+    SequenceNumber_t GetOldestUnackedSentSequenceNumber() const { return mTxOldestUnackedSeqNum; }
+    SequenceNumber_t GetTxNextSeqNum() const { return mTxNextSeqNum; }
 
     inline void SetTxFragmentSize(uint16_t size) { mTxFragmentSize = std::clamp(size, sMinFragmentSize, sMaxFragmentSize); }
     inline void SetRxFragmentSize(uint16_t size) { mRxFragmentSize = std::clamp(size, sMinFragmentSize, sMaxFragmentSize); }
@@ -154,6 +185,9 @@ protected:
     bool mExpectingAck;
     uint16_t mTxFragmentSize;
 
+    uint8_t mProtoVersion = 4;
+    bool mHasRxInOrder    = false;
+
     uint16_t mRxCharCount;
     uint16_t mRxPacketCount;
     uint16_t mTxCharCount;
@@ -162,6 +196,8 @@ protected:
     // Private functions:
     bool IsValidAck(SequenceNumber_t ack_num) const;
     CHIP_ERROR HandleAckReceived(SequenceNumber_t ack_num);
+    // The Ack Number to put in a packet being sent; records the pending acknowledgement as sent.
+    SequenceNumber_t TakeAckValue();
 };
 
 } /* namespace WiFiPAF */

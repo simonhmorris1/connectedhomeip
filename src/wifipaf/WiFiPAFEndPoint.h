@@ -29,6 +29,7 @@
 #include <lib/support/BitFlags.h>
 #include <lib/support/BufferReader.h>
 #include <lib/support/DLLUtil.h>
+#include <system/SystemClock.h>
 #include <system/SystemLayer.h>
 #include <system/SystemPacketBuffer.h>
 
@@ -108,10 +109,14 @@ private:
 
     enum class ConnectionStateFlag : uint8_t
     {
-        kCapabilitiesConfReceived = 0x02, // Ready for sent capabilities req/resp.
-        kCapabilitiesMsgReceived  = 0x04, // Capabilities request or response message received.
-        kStandAloneAckInFlight    = 0x10, // Stand-alone ack in flight.
-        kOperationInFlight        = 0x20  // Operation in flight,
+        kRxNonHandshakeSeen        = 0x01, // A packet other than a handshake packet has been received.
+        kCapabilitiesConfReceived  = 0x02, // Ready for sent capabilities req/resp.
+        kCapabilitiesMsgReceived   = 0x04, // Capabilities request or response message received.
+        kHandshakeRspResendPending = 0x08, // Version 5 device: send the handshake response again.
+        kStandAloneAckInFlight     = 0x10, // Stand-alone ack in flight.
+        kOperationInFlight         = 0x20, // Operation in flight,
+        kRetransInFlight           = 0x40, // Version 5: the operation in flight is a retransmitted packet.
+        kHandshakeRetransInFlight  = 0x80, // The operation in flight is a repeated handshake request or response.
     };
 
     // clang-format off
@@ -171,7 +176,26 @@ private:
         kAckReceivedTimerRunning       = 0x04, // Ack received timer running due to unacked sent fragment.
         kSendAckTimerRunning           = 0x08, // Send ack timer running; indicates pending ack to send.
         kReceiveConnectionTimerRunning = 0x10, // Receive connection timer running.
+        kRetransTimerRunning           = 0x20, // Version 5: retransmission timer running.
+        kHandshakeRetransTimerRunning  = 0x40, // Version 5 Commissioner: handshake request retransmission timer running.
     };
+
+    // Version 5: a copy of each sent packet other than a handshake packet, held until it is acknowledged.
+    // Prototype choice: one copy per packet (heap on Linux), freed on ack and at close.
+    struct RetransEntry
+    {
+        PacketBufferHandle buf;
+        // When the packet was first sent, or last retransmitted because a packet was received.
+        System::Clock::Timestamp triggerReference;
+        SequenceNumber_t seq;
+        bool pendingInRound;
+        bool pendingTriggered;
+    };
+    static constexpr size_t kRetransSlots = PAF_MAX_RECEIVE_WINDOW_SIZE + 1;
+    RetransEntry mRetrans[kRetransSlots]  = {};
+
+    // Version 5: the handshake request (Commissioner) or response (device), kept for retransmission.
+    PacketBufferHandle mHandshakeBuf;
 
     // Queue of outgoing messages to send when current PAFTPEngine transmission completes.
     // Re-used during connection setup to cache capabilities request and response payloads; payloads are freed when
@@ -205,7 +229,23 @@ private:
     CHIP_ERROR ContinueMessageSend();
     CHIP_ERROR DoSendStandAloneAck();
     CHIP_ERROR SendCharacteristic(PacketBufferHandle && buf);
-    CHIP_ERROR SendWrite(PacketBufferHandle && buf);
+    CHIP_ERROR SendWrite(PacketBufferHandle && buf, const char * txKind = "new");
+    CHIP_ERROR SendStoredPacket(PacketBufferHandle && buf, const char * txKind);
+
+    // Version 5:
+    bool IsV5() const { return mPafTP.IsV5(); }
+    CHIP_ERROR HandleReceivedAckV5(SequenceNumber_t ack);
+    CHIP_ERROR ReceiveV5(PacketBufferHandle && data, SequenceNumber_t seqNum);
+    CHIP_ERROR DrainReorderQueue();
+    CHIP_ERROR StoreForRetransmission(const PacketBufferHandle & packet);
+    void ReleaseAckedPackets();
+    void ClearRetransmission();
+    bool RetransRoundPending() const;
+    CHIP_ERROR SendNextRetransmission();
+    void TriggerRetransmission();
+    CHIP_ERROR ResendHandshakeResponse();
+    void StopV5Timers();
+    uint32_t RetransmissionIntervalMs() const;
 
     // Receive path:
     CHIP_ERROR HandleConnectComplete();
@@ -224,10 +264,14 @@ private:
     CHIP_ERROR StartSendAckTimer();           // Start send-ack timer if it's not already running.
     CHIP_ERROR StartWaitResourceTimer();      // Start wait-resource timer if it's not already running.
     CHIP_ERROR StartReceiveConnectionTimer(); // Start receive connection timer.
-    void StopConnectTimer();                  // Stop connect timer.
-    void StopReceiveConnectionTimer();        // Stop receive connection timer.
-    void StopAckReceivedTimer();              // Stop ack-received timer.
-    void StopSendAckTimer();                  // Stop send-ack timer.
+    CHIP_ERROR StartRetransTimer();           // Version 5: (re)start the retransmission timer with a new random factor.
+    void StopRetransTimer();
+    CHIP_ERROR StartHandshakeRetransTimer(); // Version 5 Commissioner: start the handshake request retransmission timer.
+    void StopHandshakeRetransTimer();
+    void StopConnectTimer();           // Stop connect timer.
+    void StopReceiveConnectionTimer(); // Stop receive connection timer.
+    void StopAckReceivedTimer();       // Stop ack-received timer.
+    void StopSendAckTimer();           // Stop send-ack timer.
 
     void StopWaitResourceTimer(); // Stop wait-resource timer
 
@@ -238,6 +282,8 @@ private:
     static void HandleSendAckTimeout(chip::System::Layer * systemLayer, void * appState);
 
     static void HandleWaitResourceTimeout(chip::System::Layer * systemLayer, void * appState);
+    static void HandleRetransTimeout(chip::System::Layer * systemLayer, void * appState);
+    static void HandleHandshakeRetransTimeout(chip::System::Layer * systemLayer, void * appState);
 
     // Close functions:
     void DoCloseCallback(uint8_t state, uint8_t flags, CHIP_ERROR err);

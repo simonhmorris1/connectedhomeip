@@ -17,9 +17,13 @@
 
 #include <cstdint>
 #include <cstring>
+#include <deque>
+#include <functional>
+#include <optional>
 #include <string>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 #include <pw_unit_test/framework.h>
 
@@ -29,6 +33,7 @@
 #include <lib/support/Span.h>
 #include <lib/support/TypeTraits.h>
 #include <lib/support/logging/CHIPLogging.h>
+#include <lib/support/tests/ExtraPwTestMacros.h>
 #include <platform/CHIPDeviceLayer.h>
 #include <system/RAIIMockClock.h>
 #include <system/SystemLayer.h>
@@ -66,12 +71,23 @@ public:
 
     void TearDown() override
     {
+        StopTwoPeer();
         Shutdown();
         mWiFiPAFTransport = nullptr;
     }
 
-    CHIP_ERROR WiFiPAFMessageReceived(WiFiPAFSession & RxInfo, System::PacketBufferHandle && msg) override { return mRxError; }
-    CHIP_ERROR WiFiPAFMessageSend(WiFiPAFSession & TxInfo, System::PacketBufferHandle && msg) override { return CHIP_NO_ERROR; }
+    CHIP_ERROR WiFiPAFMessageReceived(WiFiPAFSession & RxInfo, System::PacketBufferHandle && msg) override
+    {
+        if (mTwoPeer)
+        {
+            (RxInfo.id == kSubId ? mRxBySub : mRxByPub).push_back(msg->DataLength());
+        }
+        return mRxError;
+    }
+    CHIP_ERROR WiFiPAFMessageSend(WiFiPAFSession & TxInfo, System::PacketBufferHandle && msg) override
+    {
+        return mTwoPeer ? TwoPeerSend(TxInfo, std::move(msg)) : CHIP_NO_ERROR;
+    }
     CHIP_ERROR WiFiPAFCloseSession(WiFiPAFSession & SessionInfo) override { return mCloseSessionError; }
     bool WiFiPAFResourceAvailable() override { return mResourceAvailable; }
     static constexpr size_t kTestPacketLength     = 100;
@@ -105,6 +121,224 @@ public:
     {
         return mEndPoint->mConnStateFlags.Has(WiFiPAFEndPoint::ConnectionStateFlag::kStandAloneAckInFlight);
     }
+
+    // Two-peer harness: a Commissioner (subscriber) end point and a Commissionable Device (publisher) end point in this
+    // layer exchange every frame through a FIFO, under a mock clock, with per-frame loss injection.
+    static constexpr uint32_t kSubId    = 1;
+    static constexpr uint32_t kPubId    = 2;
+    static constexpr uint32_t kStepMs   = 10;
+    static constexpr uint8_t kDataFlags = to_underlying(WiFiPAFTP::HeaderFlags::kStartMessage) |
+        to_underlying(WiFiPAFTP::HeaderFlags::kContinueMessage) | to_underlying(WiFiPAFTP::HeaderFlags::kEndMessage);
+    static constexpr uint8_t kHsFlag     = to_underlying(WiFiPAFTP::HeaderFlags::kHankshake);
+    static constexpr uint8_t kAckFlag    = to_underlying(WiFiPAFTP::HeaderFlags::kFragmentAck);
+    static constexpr uint8_t kMgmtOpFlag = to_underlying(WiFiPAFTP::HeaderFlags::kManagementOpcode);
+
+    struct SentFrame
+    {
+        bool fromSub;
+        uint64_t atMs;
+        std::vector<uint8_t> bytes;
+        int ack = -1; // -1: no Ack Number field
+        int seq = -1; // -1: handshake packet
+
+        uint8_t Flags() const { return bytes[0]; }
+        bool IsHandshake() const { return (Flags() & kHsFlag) != 0; }
+        bool IsData() const { return !IsHandshake() && (Flags() & kDataFlags) != 0; }
+        bool IsStandAloneAck() const { return !IsHandshake() && (Flags() & kDataFlags) == 0; }
+    };
+
+    enum class Fate
+    {
+        kDeliver,
+        kDrop,           // lost on the air; the platform confirms the send
+        kFailOnPlatform, // not sent; the platform confirms with result false
+        kRefuse          // not sent; the platform's send call returns an error and no confirmation follows
+    };
+
+    struct PeerEvent
+    {
+        bool isConfirm;
+        bool toSub; // a delivery: the receiver; a confirmation: the sender
+        System::PacketBufferHandle buf;
+        bool result;
+    };
+
+    bool StartTwoPeer(PaftpProtoMode mode)
+    {
+        SetProtoMode(mode);
+        mClock.emplace();
+        mTwoPeer           = true;
+        WiFiPAFSession pub = {
+            .role          = kWiFiPafRole_Publisher,
+            .id            = kPubId,
+            .peer_id       = kSubId,
+            .peer_addr     = { 0xd0, 0x17, 0x69, 0xee, 0x7f, 0x01 },
+            .nodeId        = 1,
+            .discriminator = 0xF00,
+        };
+        WiFiPAFSession sub = {
+            .role          = kWiFiPafRole_Subscriber,
+            .id            = kSubId,
+            .peer_id       = kPubId,
+            .peer_addr     = { 0xd0, 0x17, 0x69, 0xee, 0x7f, 0x02 },
+            .nodeId        = 1,
+            .discriminator = 0xF00,
+        };
+        return NewEndPoint(&mPub, pub, pub.role) == CHIP_NO_ERROR && NewEndPoint(&mSub, sub, sub.role) == CHIP_NO_ERROR;
+    }
+
+    void StopTwoPeer()
+    {
+        if (!mTwoPeer)
+        {
+            return;
+        }
+        for (WiFiPAFEndPoint * ep : { mSub, mPub })
+        {
+            if (IsOpen(ep))
+            {
+                ep->DoClose(kWiFiPAFCloseFlag_AbortTransmission, WIFIPAF_ERROR_APP_CLOSED_CONNECTION);
+            }
+        }
+        mEvents.clear();
+        mSent.clear();
+        mRxBySub.clear();
+        mRxByPub.clear();
+        mFate              = nullptr;
+        mTwoPeer           = false;
+        mRouteThroughLayer = false;
+        mLastError         = CHIP_NO_ERROR;
+        mFirstError        = CHIP_NO_ERROR;
+        mSub = mPub = nullptr;
+        mClock.reset();
+        SetProtoMode(PaftpProtoMode::kV4);
+        SetFault(PaftpFault::kNone);
+    }
+
+    static bool IsOpen(const WiFiPAFEndPoint * ep) { return ep != nullptr && ep->mWiFiPafLayer != nullptr; }
+    static uint8_t Version(const WiFiPAFEndPoint * ep) { return ep->mPafTP.GetProtocolVersion(); }
+    static uint8_t WindowMax(const WiFiPAFEndPoint * ep) { return ep->mReceiveWindowMaxSize; }
+    static void CloseEp(WiFiPAFEndPoint * ep)
+    {
+        ep->DoClose(kWiFiPAFCloseFlag_AbortTransmission, WIFIPAF_ERROR_APP_CLOSED_CONNECTION);
+    }
+    static bool IsConnected(const WiFiPAFEndPoint * ep) { return IsOpen(ep) && ep->mState == WiFiPAFEndPoint::kState_Connected; }
+
+    uint64_t NowMs() { return mClock->GetMonotonicMilliseconds64().count(); }
+
+    CHIP_ERROR TwoPeerSend(WiFiPAFSession & TxInfo, System::PacketBufferHandle && msg)
+    {
+        SentFrame f;
+        f.fromSub = (TxInfo.id == kSubId);
+        f.atMs    = NowMs();
+        f.bytes.assign(msg->Start(), msg->Start() + msg->DataLength());
+        if (!f.IsHandshake())
+        {
+            size_t i = ((f.Flags() & kMgmtOpFlag) != 0) ? 2 : 1;
+            if ((f.Flags() & kAckFlag) != 0)
+            {
+                f.ack = f.bytes[i++];
+            }
+            f.seq = f.bytes[i];
+        }
+        const Fate fate = mFate ? mFate(f) : Fate::kDeliver;
+        if (fate == Fate::kRefuse)
+        {
+            return CHIP_ERROR_NOT_CONNECTED;
+        }
+        mSent.push_back(f);
+        if (fate == Fate::kDeliver)
+        {
+            mEvents.push_back({ false, !f.fromSub, System::PacketBufferHandle::NewWithData(f.bytes.data(), f.bytes.size()), true });
+        }
+        mEvents.push_back({ true, f.fromSub, nullptr, fate != Fate::kFailOnPlatform });
+        return CHIP_NO_ERROR;
+    }
+
+    void Pump()
+    {
+        while (!mEvents.empty())
+        {
+            PeerEvent ev = std::move(mEvents.front());
+            mEvents.pop_front();
+            WiFiPAFEndPoint * ep = ev.toSub ? mSub : mPub;
+            if (!IsOpen(ep))
+            {
+                continue;
+            }
+            if (ev.isConfirm)
+            {
+                mLastError = ep->HandleSendConfirmationReceived(ev.result);
+            }
+            else if (mRouteThroughLayer)
+            {
+                mLastError = OnWiFiPAFMessageReceived(ep->mSessionInfo, std::move(ev.buf)) ? CHIP_NO_ERROR : CHIP_ERROR_INTERNAL;
+            }
+            else
+            {
+                mLastError = ep->Receive(std::move(ev.buf));
+            }
+            if (mFirstError == CHIP_NO_ERROR)
+            {
+                mFirstError = mLastError;
+            }
+        }
+    }
+
+    void AdvanceMs(uint64_t ms)
+    {
+        auto & loop = static_cast<System::LayerSelectLoop &>(DeviceLayer::SystemLayer());
+        for (uint64_t t = 0; t < ms; t += kStepMs)
+        {
+            mClock->AdvanceMonotonic(System::Clock::Milliseconds64(kStepMs));
+            loop.PrepareEvents();
+            loop.HandleEvents();
+            Pump();
+        }
+    }
+
+    void Connect()
+    {
+        ASSERT_SUCCESS(mSub->StartConnect());
+        Pump();
+    }
+
+    CHIP_ERROR SendMsg(WiFiPAFEndPoint * ep, size_t len)
+    {
+        auto buf = System::PacketBufferHandle::New(len);
+        VerifyOrReturnError(!buf.IsNull(), CHIP_ERROR_NO_MEMORY);
+        buf->SetDataLength(len);
+        memset(buf->Start(), 0x5a, len);
+        CHIP_ERROR err = ep->Send(std::move(buf));
+        Pump();
+        return err;
+    }
+
+    std::vector<const SentFrame *> Frames(bool fromSub, bool (SentFrame::*kind)() const) const
+    {
+        std::vector<const SentFrame *> out;
+        for (const auto & f : mSent)
+        {
+            if (f.fromSub == fromSub && (f.*kind)())
+            {
+                out.push_back(&f);
+            }
+        }
+        return out;
+    }
+
+    bool mTwoPeer           = false;
+    bool mRouteThroughLayer = false;
+    WiFiPAFEndPoint * mSub  = nullptr;
+    WiFiPAFEndPoint * mPub  = nullptr;
+    CHIP_ERROR mLastError   = CHIP_NO_ERROR;
+    CHIP_ERROR mFirstError  = CHIP_NO_ERROR; // the first error an end point returned to Pump()
+    std::function<Fate(const SentFrame &)> mFate;
+    std::deque<PeerEvent> mEvents;
+    std::vector<SentFrame> mSent;
+    std::vector<size_t> mRxBySub;
+    std::vector<size_t> mRxByPub;
+    std::optional<System::Clock::Internal::RAIIMockClock> mClock;
 
 private:
     WiFiPAFEndPoint * mEndPoint;
@@ -943,6 +1177,535 @@ TEST_F(TestWiFiPAFLayer, DrivePendingSendsReleasesAckParkedWhileResourceUnavaila
     EXPECT_EQ(RmPafSession(PafInfoAccess::kAccSessionId, sessionInfo), CHIP_NO_ERROR);
     EpDoClose(kWiFiPAFCloseFlag_AbortTransmission, WIFIPAF_ERROR_APP_CLOSED_CONNECTION);
 }
+
+// PAFTP protocol versions offered and accepted in each prototype mode (CHIP_PAFTP_PROTO_MODE): a version 5 Commissioner
+// falls back to version 4 with a version 4 device, and the reverse.
+TEST_F(TestWiFiPAFLayer, ProtoModeSelectsOfferedVersion)
+{
+    PAFTransportCapabilitiesRequestMessage v4Req{};
+    v4Req.SetSupportedProtocolVersion(0, kWiFiPAFTransportProtocolVersion_V1);
+    PAFTransportCapabilitiesRequestMessage v5Req{};
+    v5Req.SetSupportedProtocolVersion(0, kWiFiPAFTransportProtocolVersion_V5);
+    v5Req.SetSupportedProtocolVersion(1, kWiFiPAFTransportProtocolVersion_V1);
+    PAFTransportCapabilitiesRequestMessage v6Req{};
+    v6Req.SetSupportedProtocolVersion(0, kWiFiPAFTransportProtocolVersion_V6FreeAck);
+    v6Req.SetSupportedProtocolVersion(1, kWiFiPAFTransportProtocolVersion_V1);
+
+    SetProtoMode(PaftpProtoMode::kV4);
+    EXPECT_EQ(GetHighestSupportedProtocolVersion(v4Req), kWiFiPAFTransportProtocolVersion_V1);
+    EXPECT_EQ(GetHighestSupportedProtocolVersion(v5Req), kWiFiPAFTransportProtocolVersion_V1);
+    EXPECT_EQ(GetHighestSupportedProtocolVersion(v6Req), kWiFiPAFTransportProtocolVersion_V1);
+
+    for (PaftpProtoMode mode : { PaftpProtoMode::kV5Timer, PaftpProtoMode::kV5Triggered })
+    {
+        SetProtoMode(mode);
+        EXPECT_EQ(GetHighestSupportedProtocolVersion(v4Req), kWiFiPAFTransportProtocolVersion_V1);
+        EXPECT_EQ(GetHighestSupportedProtocolVersion(v5Req), kWiFiPAFTransportProtocolVersion_V5);
+        EXPECT_EQ(GetHighestSupportedProtocolVersion(v6Req), kWiFiPAFTransportProtocolVersion_V1);
+    }
+
+    SetProtoMode(PaftpProtoMode::kFreeAck);
+    EXPECT_EQ(GetHighestSupportedProtocolVersion(v4Req), kWiFiPAFTransportProtocolVersion_V1);
+    EXPECT_EQ(GetHighestSupportedProtocolVersion(v5Req), kWiFiPAFTransportProtocolVersion_V1);
+    EXPECT_EQ(GetHighestSupportedProtocolVersion(v6Req), kWiFiPAFTransportProtocolVersion_V6FreeAck);
+
+    SetProtoMode(PaftpProtoMode::kV4);
+}
+
+#if CHIP_SYSTEM_CONFIG_USE_SOCKETS
+// The two-peer tests drive timers through System::LayerSelectLoop, as ReceiveConnectionTimerTimeout does.
+
+TEST_F(TestWiFiPAFLayer, TwoPeerV4Exchange)
+{
+    ASSERT_TRUE(StartTwoPeer(PaftpProtoMode::kV4));
+    Connect();
+    ASSERT_TRUE(IsConnected(mSub));
+    ASSERT_TRUE(IsConnected(mPub));
+    EXPECT_EQ(Version(mSub), kWiFiPAFTransportProtocolVersion_V1);
+    EXPECT_EQ(Version(mPub), kWiFiPAFTransportProtocolVersion_V1);
+
+    EXPECT_SUCCESS(SendMsg(mSub, kTestPacketLength));
+    EXPECT_EQ(mRxByPub.size(), 1u);
+    EXPECT_SUCCESS(SendMsg(mPub, kTestPacketLength));
+    EXPECT_EQ(mRxBySub.size(), 1u);
+
+    AdvanceMs(10000);
+    EXPECT_TRUE(IsConnected(mSub));
+    EXPECT_TRUE(IsConnected(mPub));
+    EXPECT_SUCCESS(mFirstError);
+}
+
+// Version 5: a lost data packet is retransmitted when the retransmission timer expires, 3 to 3.75 s after it was sent,
+// with the same bytes; every version 5 packet carries the Ack Number field; the handshake response is never retransmitted.
+TEST_F(TestWiFiPAFLayer, LostDataPacketRetransmittedByTimer)
+{
+    ASSERT_TRUE(StartTwoPeer(PaftpProtoMode::kV5Timer));
+    Connect();
+    ASSERT_TRUE(IsConnected(mSub));
+    ASSERT_TRUE(IsConnected(mPub));
+    EXPECT_EQ(Version(mSub), kWiFiPAFTransportProtocolVersion_V5);
+    EXPECT_EQ(Version(mPub), kWiFiPAFTransportProtocolVersion_V5);
+
+    bool dropped = false;
+    mFate        = [&dropped](const SentFrame & f) {
+        if (f.fromSub && f.IsData() && !dropped)
+        {
+            dropped = true;
+            return Fate::kDrop;
+        }
+        return Fate::kDeliver;
+    };
+    EXPECT_SUCCESS(SendMsg(mSub, kTestPacketLength));
+    AdvanceMs(2990);
+    EXPECT_TRUE(mRxByPub.empty());
+    AdvanceMs(770);
+    EXPECT_EQ(mRxByPub.size(), 1u);
+
+    auto data = Frames(true, &SentFrame::IsData);
+    ASSERT_EQ(data.size(), 2u);
+    EXPECT_EQ(data[0]->ack, 0); // the handshake response
+    EXPECT_EQ(data[1]->bytes, data[0]->bytes);
+    EXPECT_GE(data[1]->atMs - data[0]->atMs, 3000u);
+    EXPECT_LE(data[1]->atMs - data[0]->atMs, 3750u + kStepMs);
+
+    AdvanceMs(10000);
+    EXPECT_EQ(Frames(true, &SentFrame::IsData).size(), 2u);
+    EXPECT_EQ(Frames(false, &SentFrame::IsHandshake).size(), 1u);
+    EXPECT_TRUE(IsConnected(mSub));
+    EXPECT_TRUE(IsConnected(mPub));
+    EXPECT_SUCCESS(mFirstError);
+}
+
+// Version 5: a stand-alone ack is a stored packet like any other, so a lost one is recovered when its sender
+// retransmits it; the duplicate data packet the other peer retransmits meanwhile is discarded.
+TEST_F(TestWiFiPAFLayer, LostStandAloneAckRetransmitted)
+{
+    ASSERT_TRUE(StartTwoPeer(PaftpProtoMode::kV5Timer));
+    Connect();
+    ASSERT_TRUE(IsConnected(mSub));
+
+    bool dropped = false;
+    mFate        = [&dropped](const SentFrame & f) {
+        if (!f.fromSub && f.IsStandAloneAck() && !dropped)
+        {
+            dropped = true;
+            return Fate::kDrop;
+        }
+        return Fate::kDeliver;
+    };
+    EXPECT_SUCCESS(SendMsg(mSub, kTestPacketLength));
+    EXPECT_EQ(mRxByPub.size(), 1u);
+    AdvanceMs(9000);
+
+    auto acks = Frames(false, &SentFrame::IsStandAloneAck);
+    ASSERT_GE(acks.size(), 2u);
+    EXPECT_EQ(acks[1]->seq, acks[0]->seq);
+    EXPECT_GE(acks[1]->atMs - acks[0]->atMs, 3000u);
+    EXPECT_LE(acks[1]->atMs - acks[0]->atMs, 3750u + kStepMs);
+    EXPECT_EQ(Frames(true, &SentFrame::IsData).size(), 2u);
+    EXPECT_EQ(mRxByPub.size(), 1u);
+    EXPECT_TRUE(IsConnected(mSub));
+    EXPECT_TRUE(IsConnected(mPub));
+    EXPECT_SUCCESS(mFirstError);
+}
+
+// A Commissioner offering version 5 repeats a lost handshake request 1 to 1.25 s later.
+TEST_F(TestWiFiPAFLayer, LostHandshakeRequestRepeated)
+{
+    ASSERT_TRUE(StartTwoPeer(PaftpProtoMode::kV5Timer));
+    bool dropped = false;
+    mFate        = [&dropped](const SentFrame & f) {
+        if (f.fromSub && f.IsHandshake() && !dropped)
+        {
+            dropped = true;
+            return Fate::kDrop;
+        }
+        return Fate::kDeliver;
+    };
+    Connect();
+    AdvanceMs(990);
+    EXPECT_FALSE(IsConnected(mSub));
+    AdvanceMs(270);
+    EXPECT_TRUE(IsConnected(mSub));
+    EXPECT_TRUE(IsConnected(mPub));
+
+    auto requests = Frames(true, &SentFrame::IsHandshake);
+    ASSERT_EQ(requests.size(), 2u);
+    EXPECT_EQ(requests[1]->bytes, requests[0]->bytes);
+    EXPECT_GE(requests[1]->atMs - requests[0]->atMs, 1000u);
+    EXPECT_LE(requests[1]->atMs - requests[0]->atMs, 1250u + kStepMs);
+}
+
+// A device that supports version 5 answers a repeated handshake request again while it has received nothing else,
+// which recovers a lost handshake response.
+TEST_F(TestWiFiPAFLayer, LostHandshakeResponseAnsweredAgain)
+{
+    ASSERT_TRUE(StartTwoPeer(PaftpProtoMode::kV5Timer));
+    bool dropped = false;
+    mFate        = [&dropped](const SentFrame & f) {
+        if (!f.fromSub && f.IsHandshake() && !dropped)
+        {
+            dropped = true;
+            return Fate::kDrop;
+        }
+        return Fate::kDeliver;
+    };
+    Connect();
+    EXPECT_FALSE(IsConnected(mSub));
+    AdvanceMs(1260);
+    EXPECT_TRUE(IsConnected(mSub));
+    EXPECT_EQ(Frames(false, &SentFrame::IsHandshake).size(), 2u);
+    EXPECT_EQ(Version(mSub), kWiFiPAFTransportProtocolVersion_V5);
+
+    EXPECT_SUCCESS(SendMsg(mSub, kTestPacketLength));
+    EXPECT_EQ(mRxByPub.size(), 1u);
+    EXPECT_SUCCESS(mFirstError);
+}
+
+// Once the device has received a packet other than a handshake packet, it no longer answers a handshake request.
+TEST_F(TestWiFiPAFLayer, RepeatedRequestAfterDataNotAnswered)
+{
+    ASSERT_TRUE(StartTwoPeer(PaftpProtoMode::kV5Timer));
+    Connect();
+    ASSERT_TRUE(IsConnected(mPub));
+    EXPECT_SUCCESS(SendMsg(mSub, kTestPacketLength));
+    EXPECT_EQ(mRxByPub.size(), 1u);
+
+    auto requests = Frames(true, &SentFrame::IsHandshake);
+    ASSERT_EQ(requests.size(), 1u);
+    const std::vector<uint8_t> request = requests[0]->bytes;
+    EXPECT_SUCCESS(mPub->Receive(System::PacketBufferHandle::NewWithData(request.data(), request.size())));
+    Pump();
+    EXPECT_EQ(Frames(false, &SentFrame::IsHandshake).size(), 1u);
+    EXPECT_TRUE(IsConnected(mPub));
+}
+
+// Version 5 sessions survive 24 s in which every packet is lost: the next retransmission after the gap is delivered
+// within the 30 s acknowledgement timeout.
+TEST_F(TestWiFiPAFLayer, Absence24sRecovered)
+{
+    ASSERT_TRUE(StartTwoPeer(PaftpProtoMode::kV5Timer));
+    Connect();
+    ASSERT_TRUE(IsConnected(mSub));
+    bool absent = true;
+    mFate       = [&absent](const SentFrame &) { return absent ? Fate::kDrop : Fate::kDeliver; };
+    EXPECT_SUCCESS(SendMsg(mSub, kTestPacketLength));
+    AdvanceMs(24000);
+    EXPECT_TRUE(mRxByPub.empty());
+    absent = false;
+    AdvanceMs(4000);
+    EXPECT_EQ(mRxByPub.size(), 1u);
+    AdvanceMs(10000);
+    EXPECT_TRUE(IsConnected(mSub));
+    EXPECT_TRUE(IsConnected(mPub));
+    EXPECT_SUCCESS(mFirstError);
+}
+
+TEST_F(TestWiFiPAFLayer, Absence31sClosesSession)
+{
+    ASSERT_TRUE(StartTwoPeer(PaftpProtoMode::kV5Timer));
+    Connect();
+    ASSERT_TRUE(IsConnected(mSub));
+    mFate = [](const SentFrame &) { return Fate::kDrop; };
+    EXPECT_SUCCESS(SendMsg(mSub, kTestPacketLength));
+    AdvanceMs(29900);
+    EXPECT_TRUE(IsConnected(mSub));
+    AdvanceMs(1100);
+    EXPECT_FALSE(IsOpen(mSub));
+    EXPECT_FALSE(IsOpen(mPub));
+    EXPECT_TRUE(mRxByPub.empty());
+}
+
+// Mode 2: a packet received from the peer shows it is on the channel, so a packet unacknowledged for 0.5 s or more
+// is retransmitted at once. Mode 1 waits for the retransmission timer.
+TEST_F(TestWiFiPAFLayer, ReceivedPacketTriggersRetransmission)
+{
+    for (PaftpProtoMode mode : { PaftpProtoMode::kV5Triggered, PaftpProtoMode::kV5Timer })
+    {
+        ASSERT_TRUE(StartTwoPeer(mode));
+        Connect();
+        ASSERT_TRUE(IsConnected(mSub));
+        bool dropped = false;
+        mFate        = [&dropped](const SentFrame & f) {
+            if (f.fromSub && f.IsData() && !dropped)
+            {
+                dropped = true;
+                return Fate::kDrop;
+            }
+            return Fate::kDeliver;
+        };
+        EXPECT_SUCCESS(SendMsg(mSub, kTestPacketLength));
+        AdvanceMs(600);
+        EXPECT_SUCCESS(SendMsg(mPub, kTestPacketLength));
+        EXPECT_EQ(mRxBySub.size(), 1u);
+        if (mode == PaftpProtoMode::kV5Triggered)
+        {
+            EXPECT_EQ(mRxByPub.size(), 1u);
+            auto data = Frames(true, &SentFrame::IsData);
+            ASSERT_EQ(data.size(), 2u);
+            EXPECT_EQ(data[1]->atMs - data[0]->atMs, 600u);
+            EXPECT_EQ(data[1]->ack, 1); // rewritten to the packet just received
+        }
+        else
+        {
+            EXPECT_TRUE(mRxByPub.empty());
+        }
+        EXPECT_SUCCESS(mFirstError);
+        StopTwoPeer();
+    }
+}
+
+// Version 5 treats a stored packet the platform fails to send as a lost packet, whether the failure is reported in the
+// send confirmation or by the send call itself; version 4 closes the session.
+TEST_F(TestWiFiPAFLayer, PlatformSendFailure)
+{
+    for (Fate failure : { Fate::kFailOnPlatform, Fate::kRefuse })
+    {
+        for (PaftpProtoMode mode : { PaftpProtoMode::kV5Timer, PaftpProtoMode::kV4 })
+        {
+            ASSERT_TRUE(StartTwoPeer(mode));
+            Connect();
+            ASSERT_TRUE(IsConnected(mSub));
+            bool failed = false;
+            mFate       = [&failed, failure](const SentFrame & f) {
+                if (f.fromSub && f.IsData() && !failed)
+                {
+                    failed = true;
+                    return failure;
+                }
+                return Fate::kDeliver;
+            };
+            const CHIP_ERROR sendErr = SendMsg(mSub, kTestPacketLength);
+            if (mode == PaftpProtoMode::kV4)
+            {
+                EXPECT_FALSE(IsOpen(mSub));
+            }
+            else
+            {
+                EXPECT_SUCCESS(sendErr);
+                EXPECT_TRUE(IsConnected(mSub));
+                AdvanceMs(3760);
+                EXPECT_EQ(mRxByPub.size(), 1u);
+                EXPECT_SUCCESS(mFirstError);
+            }
+            StopTwoPeer();
+        }
+    }
+}
+
+// A handshake response the platform refuses is not in the retransmission store, so the device closes the session as
+// version 4 does, and never sends the stashed response later as data.
+TEST_F(TestWiFiPAFLayer, RefusedHandshakeResponseClosesDevice)
+{
+    ASSERT_TRUE(StartTwoPeer(PaftpProtoMode::kV5Timer));
+    mFate = [](const SentFrame & f) { return (!f.fromSub && f.IsHandshake()) ? Fate::kRefuse : Fate::kDeliver; };
+    Connect();
+    EXPECT_FALSE(IsOpen(mPub));
+    EXPECT_FALSE(IsConnected(mSub));
+    AdvanceMs(3000);
+    EXPECT_TRUE(Frames(false, &SentFrame::IsData).empty());
+}
+
+// A Commissioner closes the session when a version 5 handshake response selects a window above 127; a version 4
+// response with the same window is accepted and clamped to the local maximum, as before.
+TEST_F(TestWiFiPAFLayer, Version5WindowAbove127ClosesCommissioner)
+{
+    for (uint8_t version : { kWiFiPAFTransportProtocolVersion_V5, kWiFiPAFTransportProtocolVersion_V1 })
+    {
+        ASSERT_TRUE(StartTwoPeer(PaftpProtoMode::kV5Timer));
+        mFate = [](const SentFrame & f) { return (!f.fromSub && f.IsHandshake()) ? Fate::kDrop : Fate::kDeliver; };
+        Connect();
+        ASSERT_FALSE(IsConnected(mSub));
+
+        auto rsp = System::PacketBufferHandle::New(100);
+        ASSERT_FALSE(rsp.IsNull());
+        PAFTransportCapabilitiesResponseMessage msg{};
+        msg.mSelectedProtocolVersion = version;
+        msg.mFragmentSize            = CHIP_PAF_DEFAULT_MTU;
+        msg.mWindowSize              = 200;
+        ASSERT_SUCCESS(msg.Encode(rsp));
+        const CHIP_ERROR err = mSub->Receive(std::move(rsp));
+        if (version == kWiFiPAFTransportProtocolVersion_V5)
+        {
+            EXPECT_NE(err, CHIP_NO_ERROR);
+            EXPECT_FALSE(IsOpen(mSub));
+        }
+        else
+        {
+            EXPECT_SUCCESS(err);
+            ASSERT_TRUE(IsConnected(mSub));
+            EXPECT_EQ(WindowMax(mSub), PAF_MAX_RECEIVE_WINDOW_SIZE);
+        }
+        StopTwoPeer();
+    }
+}
+
+// Mode 2: a duplicate shows the peer is on the channel, so it triggers the retransmission of a lost packet just as a new
+// packet does. Here the device's stand-alone ack is lost; the Commissioner's timer copy of its data arrives as a
+// duplicate, and the device resends the ack at once. Mode 1 waits for the device's own timer.
+TEST_F(TestWiFiPAFLayer, DuplicateTriggersRetransmission)
+{
+    for (PaftpProtoMode mode : { PaftpProtoMode::kV5Triggered, PaftpProtoMode::kV5Timer })
+    {
+        ASSERT_TRUE(StartTwoPeer(mode));
+        Connect();
+        ASSERT_TRUE(IsConnected(mSub));
+        bool dropped = false;
+        mFate        = [&dropped](const SentFrame & f) {
+            if (!f.fromSub && f.IsStandAloneAck() && !dropped)
+            {
+                dropped = true;
+                return Fate::kDrop;
+            }
+            return Fate::kDeliver;
+        };
+        EXPECT_SUCCESS(SendMsg(mSub, kTestPacketLength));
+        EXPECT_EQ(mRxByPub.size(), 1u);
+        AdvanceMs(3760);
+
+        auto data = Frames(true, &SentFrame::IsData);
+        auto acks = Frames(false, &SentFrame::IsStandAloneAck);
+        ASSERT_EQ(data.size(), 2u);
+        ASSERT_GE(acks.size(), 1u);
+        if (mode == PaftpProtoMode::kV5Triggered)
+        {
+            ASSERT_EQ(acks.size(), 2u);
+            EXPECT_EQ(acks[1]->seq, acks[0]->seq);
+            EXPECT_EQ(acks[1]->atMs, data[1]->atMs);
+        }
+        else
+        {
+            EXPECT_EQ(acks.size(), 1u);
+        }
+        EXPECT_EQ(mRxByPub.size(), 1u);
+        EXPECT_SUCCESS(mFirstError);
+        StopTwoPeer();
+    }
+}
+
+// The version is negotiated per session: a Commissioner offering 5 and 4 with a version 4 device, and a version 4
+// Commissioner with a device that supports 5, both use version 4 and exchange data.
+TEST_F(TestWiFiPAFLayer, VersionNegotiatedAcrossModes)
+{
+    const PaftpProtoMode pairs[][2] = { { PaftpProtoMode::kV5Timer, PaftpProtoMode::kV4 },
+                                        { PaftpProtoMode::kV4, PaftpProtoMode::kV5Triggered } };
+    for (const auto & pair : pairs)
+    {
+        ASSERT_TRUE(StartTwoPeer(pair[0]));
+        ASSERT_SUCCESS(mSub->StartConnect());
+        SetProtoMode(pair[1]);
+        Pump();
+        ASSERT_TRUE(IsConnected(mSub));
+        ASSERT_TRUE(IsConnected(mPub));
+        EXPECT_EQ(Version(mSub), kWiFiPAFTransportProtocolVersion_V1);
+        EXPECT_EQ(Version(mPub), kWiFiPAFTransportProtocolVersion_V1);
+        EXPECT_SUCCESS(SendMsg(mSub, kTestPacketLength));
+        EXPECT_SUCCESS(SendMsg(mPub, kTestPacketLength));
+        EXPECT_EQ(mRxByPub.size(), 1u);
+        EXPECT_EQ(mRxBySub.size(), 1u);
+        AdvanceMs(10000);
+        EXPECT_TRUE(IsConnected(mSub));
+        EXPECT_EQ(Frames(true, &SentFrame::IsHandshake).size(), 1u);
+        EXPECT_SUCCESS(mFirstError);
+        StopTwoPeer();
+    }
+}
+
+// Closing an end point stops its handshake and data retransmission timers.
+TEST_F(TestWiFiPAFLayer, CloseStopsRetransmissionTimers)
+{
+    ASSERT_TRUE(StartTwoPeer(PaftpProtoMode::kV5Triggered));
+    mFate = [](const SentFrame & f) { return f.IsHandshake() ? Fate::kDrop : Fate::kDeliver; };
+    Connect();
+    AdvanceMs(1500);
+    ASSERT_GE(Frames(true, &SentFrame::IsHandshake).size(), 2u);
+    CloseEp(mSub);
+    size_t sent = mSent.size();
+    AdvanceMs(5000);
+    EXPECT_EQ(mSent.size(), sent);
+    StopTwoPeer();
+
+    ASSERT_TRUE(StartTwoPeer(PaftpProtoMode::kV5Triggered));
+    Connect();
+    ASSERT_TRUE(IsConnected(mSub));
+    mFate = [](const SentFrame & f) { return f.fromSub ? Fate::kDrop : Fate::kDeliver; };
+    EXPECT_SUCCESS(SendMsg(mSub, kTestPacketLength));
+    AdvanceMs(4000);
+    ASSERT_GE(Frames(true, &SentFrame::IsData).size(), 2u);
+    CloseEp(mSub);
+    CloseEp(mPub);
+    sent = mSent.size();
+    AdvanceMs(10000);
+    EXPECT_EQ(mSent.size(), sent);
+}
+
+// Fault injection on the device (CHIP_PAFTP_FAULT), driven through the layer's receive entry point as the platform
+// does: "hsreq" drops the first handshake request, which version 5 recovers by repeating it; "connect" drops the
+// first packet after ConnectNetwork starts, which the sender retransmits.
+TEST_F(TestWiFiPAFLayer, FaultInjectionDropsOnePacket)
+{
+    for (PaftpFault fault : { PaftpFault::kDropFirstHandshakeRequest, PaftpFault::kDropFirstPacketAfterConnectNetwork })
+    {
+        ASSERT_TRUE(StartTwoPeer(PaftpProtoMode::kV5Timer));
+        SetFault(fault);
+        mRouteThroughLayer = true;
+        Connect();
+        if (fault == PaftpFault::kDropFirstHandshakeRequest)
+        {
+            EXPECT_FALSE(IsConnected(mSub));
+            AdvanceMs(1260);
+            EXPECT_EQ(Frames(true, &SentFrame::IsHandshake).size(), 2u);
+        }
+        ASSERT_TRUE(IsConnected(mSub));
+        if (fault == PaftpFault::kDropFirstPacketAfterConnectNetwork)
+        {
+            OnConnectNetworkStarted();
+            EXPECT_SUCCESS(SendMsg(mSub, kTestPacketLength));
+            EXPECT_TRUE(mRxByPub.empty());
+            AdvanceMs(3760);
+        }
+        else
+        {
+            EXPECT_SUCCESS(SendMsg(mSub, kTestPacketLength));
+        }
+        EXPECT_EQ(mRxByPub.size(), 1u);
+        EXPECT_SUCCESS(mFirstError);
+        StopTwoPeer();
+    }
+
+    // "connect" drops only a packet of a session, never the handshake request of a later one.
+    ASSERT_TRUE(StartTwoPeer(PaftpProtoMode::kV5Timer));
+    SetFault(PaftpFault::kDropFirstPacketAfterConnectNetwork);
+    mRouteThroughLayer = true;
+    OnConnectNetworkStarted();
+    Connect();
+    EXPECT_TRUE(IsConnected(mSub));
+    EXPECT_EQ(Frames(true, &SentFrame::IsHandshake).size(), 1u);
+}
+
+// Mode 3 (version 6, free acks) uses a 1 to 1.25 s retransmission interval; its other changes are not built yet.
+TEST_F(TestWiFiPAFLayer, FreeAckModeRetransmitsAfterOneSecond)
+{
+    ASSERT_TRUE(StartTwoPeer(PaftpProtoMode::kFreeAck));
+    Connect();
+    ASSERT_TRUE(IsConnected(mSub));
+    EXPECT_EQ(Version(mSub), kWiFiPAFTransportProtocolVersion_V6FreeAck);
+    bool dropped = false;
+    mFate        = [&dropped](const SentFrame & f) {
+        if (f.fromSub && f.IsData() && !dropped)
+        {
+            dropped = true;
+            return Fate::kDrop;
+        }
+        return Fate::kDeliver;
+    };
+    EXPECT_SUCCESS(SendMsg(mSub, kTestPacketLength));
+    AdvanceMs(990);
+    EXPECT_TRUE(mRxByPub.empty());
+    AdvanceMs(270);
+    EXPECT_EQ(mRxByPub.size(), 1u);
+}
+#endif // CHIP_SYSTEM_CONFIG_USE_SOCKETS
 
 }; // namespace WiFiPAF
 }; // namespace chip

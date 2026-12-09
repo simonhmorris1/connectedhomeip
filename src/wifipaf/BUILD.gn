@@ -40,6 +40,9 @@ if (chip_device_config_enable_wifipaf) {
       "${chip_root}/src/lib/core",
       "${chip_root}/src/lib/support",
     ]
+
+    # Random factor of the version 5 retransmission interval.
+    deps = [ "${chip_root}/src/crypto" ]
   }
 } else {
   group("wifipaf") {

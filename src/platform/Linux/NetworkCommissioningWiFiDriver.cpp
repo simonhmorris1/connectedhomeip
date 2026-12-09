@@ -20,6 +20,9 @@
 #include <lib/support/SafeInt.h>
 #include <platform/CHIPDeviceLayer.h>
 #include <platform/Linux/NetworkCommissioningDriver.h>
+#if CHIP_DEVICE_CONFIG_ENABLE_WIFIPAF
+#include <wifipaf/WiFiPAFLayer.h>
+#endif
 
 #include <limits>
 #include <string>
@@ -276,6 +279,9 @@ CHIP_ERROR LinuxWiFiDriver::ConnectToNetwork(const WiFiNetwork & network, Connec
 
     ChipLogProgress(NetworkProvisioning, "LinuxWiFiDriver: ConnectNetwork '%s'",
                     NullTerminated(network.ssid, network.ssidLen).c_str());
+#if CHIP_DEVICE_CONFIG_ENABLE_WIFIPAF
+    WiFiPAF::WiFiPAFLayer::OnConnectNetworkStarted();
+#endif
     return ConnectivityMgrImpl().ConnectWiFiNetworkAsync(ByteSpan(network.ssid, network.ssidLen),
                                                          ByteSpan(network.credentials, network.credentialsLen), callback);
 }

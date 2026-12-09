@@ -29,6 +29,7 @@
 #include <lib/support/Span.h>
 #include <lib/support/TypeTraits.h>
 #include <lib/support/logging/CHIPLogging.h>
+#include <lib/support/tests/ExtraPwTestMacros.h>
 #include <platform/CHIPDeviceLayer.h>
 #include <system/SystemLayer.h>
 #include <system/SystemPacketBuffer.h>
@@ -226,6 +227,83 @@ TEST_F(TestWiFiPAFTP, InitResetsRxSeqHistoryIndex)
     SequenceNumber_t receivedAck = 0;
     bool didReceiveAck           = false;
     EXPECT_EQ(HandleCharacteristicReceived(std::move(buf), receivedAck, didReceiveAck), CHIP_NO_ERROR);
+}
+
+// Version 5 (spec PR #13765, Packet Acknowledgements): an ack 1 to the window size behind the oldest unacknowledged
+// packet (the next to send when all are acknowledged) is stale and ignored; any other ack outside the unacknowledged
+// range is invalid and closes the session.
+TEST_F(TestWiFiPAFTP, ClassifyAckV5)
+{
+    constexpr SequenceNumber_t kWindow = 6;
+    SetProtocolVersion(5);
+    for (int i = 0; i < 4; i++)
+    {
+        GetAndIncrementNextTxSeqNum(); // sends 0, 1, 2, 3
+    }
+    EXPECT_EQ(ClassifyAck(2, kWindow), AckClass::kValid);
+    EXPECT_SUCCESS(ApplyAck(1)); // oldest unacknowledged is now 2
+    EXPECT_EQ(ClassifyAck(1, kWindow), AckClass::kStale);
+    EXPECT_EQ(ClassifyAck(0, kWindow), AckClass::kStale);
+    EXPECT_EQ(ClassifyAck(252, kWindow), AckClass::kStale);   // 6 behind 2, modulo 256
+    EXPECT_EQ(ClassifyAck(251, kWindow), AckClass::kInvalid); // 7 behind
+    EXPECT_EQ(ClassifyAck(4, kWindow), AckClass::kInvalid);   // never sent
+
+    EXPECT_SUCCESS(ApplyAck(3)); // all acknowledged: the reference is the next to send, 4
+    EXPECT_FALSE(ExpectingAck());
+    EXPECT_EQ(ClassifyAck(3, kWindow), AckClass::kStale);
+    EXPECT_EQ(ClassifyAck(4, kWindow), AckClass::kInvalid);
+}
+
+// Version 5: once anything has been received in order (a Commissioner's handshake response implies sequence 0),
+// every new packet carries the Ack Number field, set to the last sequence number received in order.
+TEST_F(TestWiFiPAFTP, AckFieldOnEveryV5Packet)
+{
+    SetProtocolVersion(5);
+    ASSERT_TRUE(HasRxInOrder());
+    PacketBufferHandle msg = System::PacketBufferHandle::New(32);
+    ASSERT_FALSE(msg.IsNull());
+    msg->SetDataLength(10);
+    ASSERT_TRUE(HandleCharacteristicSend(std::move(msg), false));
+    PacketBufferHandle sent = BorrowTxPacket();
+    BitFlags<HeaderFlags> flags(sent->Start()[0]);
+    EXPECT_TRUE(flags.Has(HeaderFlags::kFragmentAck));
+    EXPECT_EQ(sent->Start()[1], 0); // ack = 0, the handshake response
+    EXPECT_EQ(sent->Start()[2], 0); // seq = 0
+}
+
+TEST_F(TestWiFiPAFTP, NoAckFieldOnV4PacketWithoutPendingAck)
+{
+    PacketBufferHandle msg = System::PacketBufferHandle::New(32);
+    ASSERT_FALSE(msg.IsNull());
+    msg->SetDataLength(10);
+    ASSERT_TRUE(HandleCharacteristicSend(std::move(msg), false));
+    BitFlags<HeaderFlags> flags(BorrowTxPacket()->Start()[0]);
+    EXPECT_FALSE(flags.Has(HeaderFlags::kFragmentAck));
+}
+
+// Version 5: the endpoint applies acks; the engine keeps the payload of an in-order packet whatever its ack says.
+// In version 4 an ack outside the unacknowledged range drops the payload (WiFiPAFTP::HandleCharacteristicReceived).
+TEST_F(TestWiFiPAFTP, V5KeepsPayloadOfPacketWithOldAck)
+{
+    SetProtocolVersion(5);
+    const uint8_t frame[] = {
+        static_cast<uint8_t>(to_underlying(HeaderFlags::kStartMessage) | to_underlying(HeaderFlags::kEndMessage) |
+                             to_underlying(HeaderFlags::kFragmentAck)),
+        200, // ack: nothing was sent, so not a valid ack
+        1,   // seq: the next expected (a Commissioner expects 1 after the handshake response)
+        2,
+        0, // message length 2
+        0xAA,
+        0xBB, // payload
+    };
+    PacketBufferHandle rx = System::PacketBufferHandle::NewWithData(frame, sizeof(frame));
+    ASSERT_FALSE(rx.IsNull());
+    SequenceNumber_t ack = 0;
+    bool didReceiveAck   = false;
+    EXPECT_SUCCESS(HandleCharacteristicReceived(std::move(rx), ack, didReceiveAck));
+    EXPECT_TRUE(didReceiveAck);
+    EXPECT_EQ(RxState(), kState_Complete);
+    EXPECT_EQ(GetRxNextSeqNum(), 2);
 }
 }; // namespace WiFiPAF
 }; // namespace chip

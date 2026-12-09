@@ -29,9 +29,11 @@
 #include <cstring>
 #include <utility>
 
+#include <crypto/RandUtils.h>
 #include <lib/support/BitFlags.h>
 #include <lib/support/BufferReader.h>
 #include <lib/support/CodeUtils.h>
+#include <lib/support/TypeTraits.h>
 #include <lib/support/logging/CHIPLogging.h>
 #include <system/SystemClock.h>
 #include <system/SystemLayer.h>
@@ -87,14 +89,51 @@
 namespace chip {
 namespace WiFiPAF {
 
+namespace {
+
+// Logs one PAFTP packet: direction, kind, sequence number and Ack Number (-1 when absent), length.
+void LogPaftpPacket(const char * direction, const char * kind, const PacketBufferHandle & buf)
+{
+    if (buf.IsNull() || buf->DataLength() == 0)
+    {
+        return;
+    }
+    const uint8_t * p = buf->Start();
+    const size_t len  = buf->DataLength();
+    BitFlags<WiFiPAFTP::HeaderFlags> flags(p[0]);
+    int seq = -1;
+    int ack = -1;
+    if (!flags.Has(WiFiPAFTP::HeaderFlags::kHankshake))
+    {
+        size_t offset = kTransferProtocolHeaderFlagsSize;
+        if (flags.Has(WiFiPAFTP::HeaderFlags::kManagementOpcode))
+        {
+            offset += kTransferProtocolMgmtOpSize;
+        }
+        if (flags.Has(WiFiPAFTP::HeaderFlags::kFragmentAck) && offset < len)
+        {
+            ack = p[offset];
+            offset += kTransferProtocolAckSize;
+        }
+        if (offset < len)
+        {
+            seq = p[offset];
+        }
+    }
+    ChipLogProgress(WiFiPAF, "PAFTP %s %s seq=%d ack=%d flags=0x%02x len=%u", direction, kind, seq, ack, p[0],
+                    static_cast<unsigned>(len));
+}
+
+} // namespace
+
 CHIP_ERROR WiFiPAFEndPoint::StartConnect()
 {
     CHIP_ERROR err = CHIP_NO_ERROR;
     PAFTransportCapabilitiesRequestMessage req;
     PacketBufferHandle buf;
-    constexpr uint8_t numVersions =
-        CHIP_PAF_TRANSPORT_PROTOCOL_MAX_SUPPORTED_VERSION - CHIP_PAF_TRANSPORT_PROTOCOL_MIN_SUPPORTED_VERSION + 1;
-    static_assert(numVersions <= NUM_PAFTP_SUPPORTED_PROTOCOL_VERSIONS, "Incompatibly protocol versions");
+    uint8_t versions[kMaxPaftpModeVersions];
+    const size_t numVersions = WiFiPAFLayer::GetSupportedProtocolVersions(versions);
+    static_assert(kMaxPaftpModeVersions <= NUM_PAFTP_SUPPORTED_PROTOCOL_VERSIONS, "Incompatible protocol versions");
 
     // Ensure we're in the correct state.
     VerifyOrExit(mState == kState_Ready, err = CHIP_ERROR_INCORRECT_STATE);
@@ -109,10 +148,10 @@ CHIP_ERROR WiFiPAFEndPoint::StartConnect()
     req.mMtu        = CHIP_PAF_DEFAULT_MTU;
     req.mWindowSize = PAF_MAX_RECEIVE_WINDOW_SIZE;
 
-    // Populate request with highest supported protocol versions
-    for (uint8_t i = 0; i < numVersions; i++)
+    // Populate request with the supported protocol versions, highest first
+    for (size_t i = 0; i < numVersions; i++)
     {
-        req.SetSupportedProtocolVersion(i, static_cast<uint8_t>(CHIP_PAF_TRANSPORT_PROTOCOL_MAX_SUPPORTED_VERSION - i));
+        req.SetSupportedProtocolVersion(static_cast<uint8_t>(i), versions[i]);
     }
 
     err = req.Encode(buf);
@@ -126,8 +165,19 @@ CHIP_ERROR WiFiPAFEndPoint::StartConnect()
     // Add reference to message fragment. CHIP retains partial ownership of message fragment's packet buffer,
     // since this is the same buffer as that of the whole message, just with a fragmenter-modified payload offset
     // and data length, by a Retain() on the handle when calling this function.
-    err = SendWrite(buf.Retain());
+    err = SendWrite(buf.Retain(), "hs-req");
     SuccessOrExit(err);
+
+    // A Commissioner that supports version 5 retransmits its request until a response arrives.
+    if (WiFiPAFLayer::GetProtoMode() != PaftpProtoMode::kV4)
+    {
+        mHandshakeBuf = PacketBufferHandle::NewWithData(buf->Start(), buf->DataLength());
+        if (!mHandshakeBuf.IsNull())
+        {
+            err = StartHandshakeRetransTimer();
+            SuccessOrExit(err);
+        }
+    }
     // Free request buffer on write confirmation. Stash a reference to it in mSendQueue, which we don't use anyway
     // until the connection has been set up.
     QueueTx(std::move(buf), kType_Data);
@@ -270,6 +320,7 @@ void WiFiPAFEndPoint::FinalizeClose(uint8_t oldState, uint8_t flags, CHIP_ERROR 
             StopAckReceivedTimer();
             StopSendAckTimer();
             StopWaitResourceTimer();
+            StopV5Timers();
             mConnStateFlags.Set(ConnectionStateFlag::kOperationInFlight);
         }
         else
@@ -308,6 +359,7 @@ void WiFiPAFEndPoint::Free()
 
     StopSendAckTimer();
     StopWaitResourceTimer();
+    StopV5Timers();
 
     // Clear callbacks.
     mOnPafSubscribeComplete = nullptr;
@@ -355,6 +407,7 @@ CHIP_ERROR WiFiPAFEndPoint::Init(WiFiPAFLayer * WiFiPafLayer, WiFiPAFSession & S
     mReceiveWindowMaxSize    = 0;
     mSendQueue               = nullptr;
     mAckToSend               = nullptr;
+    mHandshakeBuf            = nullptr;
     ItemsInReorderQueue      = 0;
 
     ChipLogDebugWiFiPAFEndPoint(WiFiPAF, "initialized local rx window, size = %u", mLocalReceiveWindowSize);
@@ -369,10 +422,18 @@ CHIP_ERROR WiFiPAFEndPoint::SendCharacteristic(PacketBufferHandle && buf)
 {
     CHIP_ERROR err = CHIP_NO_ERROR;
 
-    SuccessOrExit(err = SendWrite(std::move(buf)));
+    if (IsV5())
+    {
+        SuccessOrExit(err = StoreForRetransmission(buf));
+    }
+    SuccessOrExit(err = SendStoredPacket(std::move(buf), "new"));
     // Write succeeded, so shrink remote receive window counter by 1.
     mRemoteReceiveWindowSize = static_cast<SequenceNumber_t>(mRemoteReceiveWindowSize - 1);
     ChipLogDebugWiFiPAFEndPoint(WiFiPAF, "decremented remote rx window, new size = %u", mRemoteReceiveWindowSize);
+    if (IsV5() && !mTimerStateFlags.Has(TimerStateFlag::kRetransTimerRunning))
+    {
+        err = StartRetransTimer();
+    }
 exit:
     return err;
 }
@@ -434,7 +495,8 @@ exit:
 bool WiFiPAFEndPoint::PrepareNextFragment(PacketBufferHandle && data, bool & sentAck)
 {
     // If we have a pending fragment acknowledgement to send, piggyback it on the fragment we're about to transmit.
-    if (mTimerStateFlags.Has(TimerStateFlag::kSendAckTimerRunning))
+    // Version 5: every packet carries the Ack Number field once anything has been received in order.
+    if (IsV5() ? mPafTP.HasRxInOrder() : mTimerStateFlags.Has(TimerStateFlag::kSendAckTimerRunning))
     {
         // Reset local receive window counter.
         mLocalReceiveWindowSize = mReceiveWindowMaxSize;
@@ -519,7 +581,12 @@ CHIP_ERROR WiFiPAFEndPoint::HandleFragmentConfirmationReceived(bool result)
         mConnStateFlags.Clear(ConnectionStateFlag::kStandAloneAckInFlight);
     }
 
-    if (result != true)
+    if (result != true && IsV5())
+    {
+        // Version 5: a packet the platform failed to send is a lost packet; the retransmission timer recovers it.
+        ChipLogError(WiFiPAF, "PAFTP tx failed on the platform, treated as lost");
+    }
+    else if (result != true)
     {
         // Something wrong in writing packets
         ChipLogError(WiFiPAF, "Failed to send PAF packet");
@@ -560,11 +627,43 @@ CHIP_ERROR WiFiPAFEndPoint::HandleSendConfirmationReceived(bool result)
     // Mark outstanding operation as finished.
     mConnStateFlags.Clear(ConnectionStateFlag::kOperationInFlight);
 
+    // A repeated handshake request or response: no handshake or fragment state to update.
+    if (mConnStateFlags.Has(ConnectionStateFlag::kHandshakeRetransInFlight))
+    {
+        mConnStateFlags.Clear(ConnectionStateFlag::kHandshakeRetransInFlight);
+        if (!result)
+        {
+            ChipLogError(WiFiPAF, "PAFTP tx of a repeated handshake packet failed on the platform");
+        }
+        VerifyOrReturnError(IsConnected(mState), CHIP_NO_ERROR);
+        CHIP_ERROR err = DriveSending();
+        if (err != CHIP_NO_ERROR)
+        {
+            DoClose(kWiFiPAFCloseFlag_AbortTransmission, err);
+        }
+        return err;
+    }
+
     // If confirmation was for outbound portion of PAFTP connect handshake...
     if (!mConnStateFlags.Has(ConnectionStateFlag::kCapabilitiesConfReceived))
     {
         mConnStateFlags.Set(ConnectionStateFlag::kCapabilitiesConfReceived);
         return HandleHandshakeConfirmationReceived();
+    }
+
+    if (mConnStateFlags.Has(ConnectionStateFlag::kRetransInFlight))
+    {
+        mConnStateFlags.Clear(ConnectionStateFlag::kRetransInFlight);
+        if (!result)
+        {
+            ChipLogError(WiFiPAF, "PAFTP tx of a retransmission failed on the platform, treated as lost");
+        }
+        CHIP_ERROR err = DriveSending();
+        if (err != CHIP_NO_ERROR)
+        {
+            DoClose(kWiFiPAFCloseFlag_AbortTransmission, err);
+        }
+        return err;
     }
 
     return HandleFragmentConfirmationReceived(result);
@@ -574,6 +673,13 @@ CHIP_ERROR WiFiPAFEndPoint::DriveStandAloneAck()
 {
     // Stop send-ack timer if running.
     StopSendAckTimer();
+
+    // Version 5: never send a stand-alone ack with nothing new received in order (a retransmission may have
+    // carried the pending ack already).
+    if (IsV5() && !mPafTP.HasUnackedData() && mAckToSend.IsNull())
+    {
+        return CHIP_NO_ERROR;
+    }
 
     // If stand-alone ack not already pending, allocate new payload buffer here.
     if (mAckToSend.IsNull())
@@ -598,7 +704,15 @@ CHIP_ERROR WiFiPAFEndPoint::DoSendStandAloneAck()
     mLocalReceiveWindowSize = mReceiveWindowMaxSize;
     ChipLogDebugWiFiPAFEndPoint(WiFiPAF, "reset local rx window on stand-alone ack tx, size = %u", mLocalReceiveWindowSize);
 
-    mConnStateFlags.Set(ConnectionStateFlag::kStandAloneAckInFlight);
+    if (mConnStateFlags.Has(ConnectionStateFlag::kOperationInFlight))
+    {
+        mConnStateFlags.Set(ConnectionStateFlag::kStandAloneAckInFlight);
+    }
+    else
+    {
+        // Version 5: the platform refused the ack synchronously; it is a lost packet, retransmitted from the store.
+        mAckToSend = nullptr;
+    }
 
     // Start ack received timer, if it's not already running.
     return StartAckReceivedTimer();
@@ -606,6 +720,22 @@ CHIP_ERROR WiFiPAFEndPoint::DoSendStandAloneAck()
 
 CHIP_ERROR WiFiPAFEndPoint::DriveSending()
 {
+    // Repeated handshake responses and version 5 retransmissions go first, outside the window rules.
+    if (!mConnStateFlags.Has(ConnectionStateFlag::kOperationInFlight) &&
+        (mConnStateFlags.Has(ConnectionStateFlag::kHandshakeRspResendPending) || (IsV5() && RetransRoundPending())))
+    {
+        if (!mWiFiPafLayer->mWiFiPAFTransport->WiFiPAFResourceAvailable())
+        {
+            return StartWaitResourceTimer();
+        }
+        mResourceWaitCount = 0;
+        if (mConnStateFlags.Has(ConnectionStateFlag::kHandshakeRspResendPending))
+        {
+            return ResendHandshakeResponse();
+        }
+        return SendNextRetransmission();
+    }
+
     // If receiver's window is almost closed and we don't have an ack to send, OR we do have an ack to send but
     // receiver's window is completely empty, OR another operation is in flight, awaiting confirmation...
     if ((mRemoteReceiveWindowSize <= WIFIPAF_WINDOW_NO_ACK_SEND_THRESHOLD &&
@@ -755,14 +885,21 @@ CHIP_ERROR WiFiPAFEndPoint::HandleCapabilitiesRequestReceived(PacketBufferHandle
         // Set Rx and Tx fragment sizes to the same value
         mPafTP.SetRxFragmentSize(resp.mFragmentSize);
         mPafTP.SetTxFragmentSize(resp.mFragmentSize);
+        mPafTP.SetProtocolVersion(resp.mSelectedProtocolVersion);
     }
 
     ChipLogProgress(WiFiPAF, "using PAFTP fragment sizes rx %d / tx %d.", mPafTP.GetRxFragmentSize(), mPafTP.GetTxFragmentSize());
     ReturnErrorOnFailure(resp.Encode(responseBuf));
 
     CHIP_ERROR err;
-    err = SendWrite(responseBuf.Retain());
+    err = SendWrite(responseBuf.Retain(), "hs-rsp");
     SuccessOrExit(err);
+
+    // A device that supports version 5 answers a repeated request again, until another packet arrives.
+    if (WiFiPAFLayer::GetProtoMode() != PaftpProtoMode::kV4)
+    {
+        mHandshakeBuf = PacketBufferHandle::NewWithData(responseBuf->Start(), responseBuf->DataLength());
+    }
 
     // Stash capabilities response payload
     QueueTx(std::move(responseBuf), kType_Data);
@@ -784,15 +921,17 @@ CHIP_ERROR WiFiPAFEndPoint::HandleCapabilitiesResponseReceived(PacketBufferHandl
 
     VerifyOrReturnError(resp.mFragmentSize >= WiFiPAFTP::sMinFragmentSize, WIFIPAF_ERROR_INVALID_FRAGMENT_SIZE);
 
-    ChipLogProgress(WiFiPAF, "Publisher chose PAFTP version %d; subscriber expected between %d and %d",
-                    resp.mSelectedProtocolVersion, CHIP_PAF_TRANSPORT_PROTOCOL_MIN_SUPPORTED_VERSION,
-                    CHIP_PAF_TRANSPORT_PROTOCOL_MAX_SUPPORTED_VERSION);
+    ChipLogProgress(WiFiPAF, "Publisher chose PAFTP version %d; subscriber protocol mode %u", resp.mSelectedProtocolVersion,
+                    to_underlying(WiFiPAFLayer::GetProtoMode()));
 
-    if ((resp.mSelectedProtocolVersion < CHIP_PAF_TRANSPORT_PROTOCOL_MIN_SUPPORTED_VERSION) ||
-        (resp.mSelectedProtocolVersion > CHIP_PAF_TRANSPORT_PROTOCOL_MAX_SUPPORTED_VERSION))
+    StopHandshakeRetransTimer();
+    mHandshakeBuf = nullptr;
+
+    if (!WiFiPAFLayer::IsSupportedProtocolVersion(resp.mSelectedProtocolVersion))
     {
         return WIFIPAF_ERROR_INCOMPATIBLE_PROTOCOL_VERSIONS;
     }
+    mPafTP.SetProtocolVersion(resp.mSelectedProtocolVersion);
 
     // Set fragment size as minimum of (reported ATT MTU, BTP characteristic size)
     resp.mFragmentSize = std::min(resp.mFragmentSize, WiFiPAFTP::sMaxFragmentSize);
@@ -807,6 +946,12 @@ CHIP_ERROR WiFiPAFEndPoint::HandleCapabilitiesResponseReceived(PacketBufferHandl
     {
         // The Window size should be at least PAF_MIN_RECEIVE_WINDOW_SIZE to ensure PAF stability and avoid underflow problems.
         ChipLogError(WiFiPAF, "Small window size: %u, reject due to stability requirement", resp.mWindowSize);
+        mState = kState_Aborting;
+        return CHIP_ERROR_INVALID_ARGUMENT;
+    }
+    if (IsV5() && resp.mWindowSize > PAFTP_V5_MAX_WINDOW_SIZE)
+    {
+        ChipLogError(WiFiPAF, "Window size %u too large for PAFTP version %u", resp.mWindowSize, resp.mSelectedProtocolVersion);
         mState = kState_Aborting;
         return CHIP_ERROR_INVALID_ARGUMENT;
     }
@@ -941,11 +1086,24 @@ CHIP_ERROR WiFiPAFEndPoint::Receive(PacketBufferHandle && data)
     Encoding::LittleEndian::Reader reader(data->Start(), data->DataLength());
     CHIP_ERROR err = CHIP_NO_ERROR;
 
+    LogPaftpPacket("rx", "pkt", data);
     err = GetPktSn(reader, data->Start(), seqNum);
     if (err != CHIP_NO_ERROR)
     {
         // Failed to get SeqNum. => Pass down to PAFTP engine directly
         return RxPacketProcess(std::move(data));
+    }
+
+    mConnStateFlags.Set(ConnectionStateFlag::kRxNonHandshakeSeen);
+    if (mRole == kWiFiPafRole_Publisher)
+    {
+        // The Commissioner has received the handshake response: no repeated request is answered from now on.
+        mHandshakeBuf = nullptr;
+        mConnStateFlags.Clear(ConnectionStateFlag::kHandshakeRspResendPending);
+    }
+    if (IsV5())
+    {
+        return ReceiveV5(std::move(data), seqNum);
     }
     /*
         If reorder-queue is not empty => Need to queue the packet whose SeqNum is the next one at
@@ -973,11 +1131,23 @@ CHIP_ERROR WiFiPAFEndPoint::Receive(PacketBufferHandle && data)
         ItemsInReorderQueue++;
     }
 
+    return DrainReorderQueue();
+}
+
+CHIP_ERROR WiFiPAFEndPoint::DrainReorderQueue()
+{
     // Consume the packets in the reorder queue if no hole exists
     if (ReorderQueue[0].IsNull())
     {
         // The hole still exists => Can't continue
-        ChipLogError(WiFiPAF, "The hole still exists. Packets in reorder-queue: %u", ItemsInReorderQueue);
+        if (IsV5())
+        {
+            ChipLogDetail(WiFiPAF, "The hole still exists. Packets in reorder-queue: %u", ItemsInReorderQueue);
+        }
+        else
+        {
+            ChipLogError(WiFiPAF, "The hole still exists. Packets in reorder-queue: %u", ItemsInReorderQueue);
+        }
         return CHIP_NO_ERROR;
     }
     uint8_t qidx;
@@ -1005,7 +1175,285 @@ CHIP_ERROR WiFiPAFEndPoint::Receive(PacketBufferHandle && data)
             ReorderQueue[qidx]  = nullptr;
         }
     }
-    return err;
+    return CHIP_NO_ERROR;
+}
+
+CHIP_ERROR WiFiPAFEndPoint::ReceiveV5(PacketBufferHandle && data, SequenceNumber_t seqNum)
+{
+    // Process the Ack Number of every packet first, held and duplicate packets included; a held packet's ack is
+    // therefore applied once, on arrival, never again when it is dequeued.
+    BitFlags<WiFiPAFTP::HeaderFlags> flags(data->Start()[0]);
+    if (flags.Has(WiFiPAFTP::HeaderFlags::kFragmentAck))
+    {
+        const size_t ackOffset = kTransferProtocolHeaderFlagsSize +
+            (flags.Has(WiFiPAFTP::HeaderFlags::kManagementOpcode) ? kTransferProtocolMgmtOpSize : 0);
+        CHIP_ERROR err = HandleReceivedAckV5(data->Start()[ackOffset]);
+        if (err != CHIP_NO_ERROR)
+        {
+            DoClose(kWiFiPAFCloseFlag_AbortTransmission, err);
+            return err;
+        }
+        VerifyOrReturnError(IsConnected(mState), CHIP_NO_ERROR);
+    }
+
+    // Classify by the difference, modulo 256, from the next sequence number expected.
+    SequenceNumber_t expected = mPafTP.GetRxNextSeqNum();
+    SequenceNumber_t ahead    = OffsetSeqNum(seqNum, expected);
+    if (ahead < mReceiveWindowMaxSize)
+    {
+        if (ahead == 0 && ItemsInReorderQueue == 0)
+        {
+            ReturnErrorOnFailure(RxPacketProcess(std::move(data)));
+        }
+        else
+        {
+            ChipLogProgress(WiFiPAF, "PAFTP rx held seq=%u expected=%u", seqNum, expected);
+            if (ReorderQueue[ahead].IsNull())
+            {
+                ReorderQueue[ahead] = std::move(data);
+                ItemsInReorderQueue++;
+            }
+            ReturnErrorOnFailure(DrainReorderQueue());
+        }
+    }
+    else
+    {
+        SequenceNumber_t behind = OffsetSeqNum(expected, seqNum);
+        if (behind < 1 || behind > mReceiveWindowMaxSize)
+        {
+            ChipLogError(WiFiPAF, "PAFTP rx invalid seq=%u expected=%u, closing", seqNum, expected);
+            DoClose(kWiFiPAFCloseFlag_AbortTransmission, WIFIPAF_ERROR_INVALID_PAFTP_SEQUENCE_NUMBER);
+            return WIFIPAF_ERROR_INVALID_PAFTP_SEQUENCE_NUMBER;
+        }
+        ChipLogProgress(WiFiPAF, "PAFTP rx duplicate seq=%u expected=%u, discarded", seqNum, expected);
+    }
+
+    VerifyOrReturnError(IsConnected(mState), CHIP_NO_ERROR);
+    // Send only after the packet is processed, so that the next packet sent acknowledges it.
+    CHIP_ERROR err = DriveSending();
+    if (err != CHIP_NO_ERROR)
+    {
+        DoClose(kWiFiPAFCloseFlag_AbortTransmission, err);
+        return err;
+    }
+    TriggerRetransmission();
+    return CHIP_NO_ERROR;
+}
+
+CHIP_ERROR WiFiPAFEndPoint::HandleReceivedAckV5(SequenceNumber_t ack)
+{
+    switch (mPafTP.ClassifyAck(ack, mReceiveWindowMaxSize))
+    {
+    case WiFiPAFTP::AckClass::kInvalid:
+        ChipLogError(WiFiPAF, "PAFTP rx invalid ack=%u", ack);
+        return WIFIPAF_ERROR_INVALID_ACK;
+    case WiFiPAFTP::AckClass::kStale:
+        ChipLogDetail(WiFiPAF, "PAFTP rx stale ack=%u, ignored", ack);
+        return CHIP_NO_ERROR;
+    case WiFiPAFTP::AckClass::kValid:
+        break;
+    }
+
+    ReturnErrorOnFailure(mPafTP.ApplyAck(ack));
+    ReleaseAckedPackets();
+
+    if (!mPafTP.ExpectingAck())
+    {
+        StopAckReceivedTimer();
+        StopRetransTimer();
+        if (mState == kState_Closing && mSendQueue.IsNull() && mPafTP.TxState() == WiFiPAFTP::kState_Idle)
+        {
+            FinalizeClose(mState, kWiFiPAFCloseFlag_SuppressCallback, CHIP_NO_ERROR);
+            return CHIP_NO_ERROR;
+        }
+    }
+    else
+    {
+        StopAckReceivedTimer();
+        ReturnErrorOnFailure(StartAckReceivedTimer());
+        ReturnErrorOnFailure(StartRetransTimer());
+    }
+
+    mRemoteReceiveWindowSize = AdjustRemoteReceiveWindow(ack, mReceiveWindowMaxSize, mPafTP.GetNewestUnackedSentSequenceNumber());
+    return CHIP_NO_ERROR;
+}
+
+CHIP_ERROR WiFiPAFEndPoint::StoreForRetransmission(const PacketBufferHandle & packet)
+{
+    Encoding::LittleEndian::Reader reader(packet->Start(), packet->DataLength());
+    SequenceNumber_t seq;
+    ReturnErrorOnFailure(GetPktSn(reader, packet->Start(), seq));
+    for (auto & entry : mRetrans)
+    {
+        if (entry.buf.IsNull())
+        {
+            entry.buf = PacketBufferHandle::NewWithData(packet->Start(), packet->DataLength());
+            if (entry.buf.IsNull())
+            {
+                ChipLogError(WiFiPAF, "PAFTP: no memory to keep seq=%u for retransmission", seq);
+                return CHIP_ERROR_NO_MEMORY;
+            }
+            entry.seq              = seq;
+            entry.triggerReference = System::SystemClock().GetMonotonicTimestamp();
+            entry.pendingInRound   = false;
+            entry.pendingTriggered = false;
+            return CHIP_NO_ERROR;
+        }
+    }
+    ChipLogError(WiFiPAF, "PAFTP: retransmission store full, seq=%u not kept", seq);
+    return CHIP_ERROR_NO_MEMORY;
+}
+
+void WiFiPAFEndPoint::ReleaseAckedPackets()
+{
+    const bool expecting        = mPafTP.ExpectingAck();
+    SequenceNumber_t oldest     = mPafTP.GetOldestUnackedSentSequenceNumber();
+    SequenceNumber_t newest     = mPafTP.GetNewestUnackedSentSequenceNumber();
+    const SequenceNumber_t span = OffsetSeqNum(newest, oldest);
+    for (auto & entry : mRetrans)
+    {
+        if (!entry.buf.IsNull() && (!expecting || OffsetSeqNum(entry.seq, oldest) > span))
+        {
+            entry.buf              = nullptr;
+            entry.pendingInRound   = false;
+            entry.pendingTriggered = false;
+        }
+    }
+}
+
+void WiFiPAFEndPoint::ClearRetransmission()
+{
+    for (auto & entry : mRetrans)
+    {
+        entry.buf              = nullptr;
+        entry.pendingInRound   = false;
+        entry.pendingTriggered = false;
+    }
+}
+
+bool WiFiPAFEndPoint::RetransRoundPending() const
+{
+    for (const auto & entry : mRetrans)
+    {
+        if (!entry.buf.IsNull() && entry.pendingInRound)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+CHIP_ERROR WiFiPAFEndPoint::SendNextRetransmission()
+{
+    // Oldest first: the smallest distance from the oldest unacknowledged sequence number.
+    SequenceNumber_t oldest = mPafTP.GetOldestUnackedSentSequenceNumber();
+    RetransEntry * next     = nullptr;
+    for (auto & entry : mRetrans)
+    {
+        if (entry.buf.IsNull() || !entry.pendingInRound)
+        {
+            continue;
+        }
+        if (next == nullptr || OffsetSeqNum(entry.seq, oldest) < OffsetSeqNum(next->seq, oldest))
+        {
+            next = &entry;
+        }
+    }
+    VerifyOrReturnError(next != nullptr, CHIP_NO_ERROR);
+
+    const bool triggered   = next->pendingTriggered;
+    next->pendingInRound   = false;
+    next->pendingTriggered = false;
+    if (triggered)
+    {
+        next->triggerReference = System::SystemClock().GetMonotonicTimestamp();
+    }
+
+    // The Ack Number becomes the last packet received in order, which sends any pending acknowledgement.
+    uint8_t * header = next->buf->Start();
+    BitFlags<WiFiPAFTP::HeaderFlags> flags(header[0]);
+    if (flags.Has(WiFiPAFTP::HeaderFlags::kFragmentAck))
+    {
+        const size_t ackOffset = kTransferProtocolHeaderFlagsSize +
+            (flags.Has(WiFiPAFTP::HeaderFlags::kManagementOpcode) ? kTransferProtocolMgmtOpSize : 0);
+        header[ackOffset] = mPafTP.GetLastRxInOrderSeqNum();
+        mPafTP.RecordAckSent();
+        StopSendAckTimer();
+        mLocalReceiveWindowSize = mReceiveWindowMaxSize;
+        if (!mConnStateFlags.Has(ConnectionStateFlag::kStandAloneAckInFlight))
+        {
+            mAckToSend = nullptr;
+        }
+    }
+
+    ReturnErrorOnFailure(SendStoredPacket(next->buf.Retain(), triggered ? "trigger" : "timer"));
+    if (mConnStateFlags.Has(ConnectionStateFlag::kOperationInFlight))
+    {
+        mConnStateFlags.Set(ConnectionStateFlag::kRetransInFlight);
+    }
+    return CHIP_NO_ERROR;
+}
+
+void WiFiPAFEndPoint::TriggerRetransmission()
+{
+    const PaftpProtoMode mode = WiFiPAFLayer::GetProtoMode();
+    if (!IsV5() || (mode != PaftpProtoMode::kV5Triggered && mode != PaftpProtoMode::kFreeAck))
+    {
+        return;
+    }
+    const System::Clock::Timestamp now = System::SystemClock().GetMonotonicTimestamp();
+    bool any                           = false;
+    for (auto & entry : mRetrans)
+    {
+        if (entry.buf.IsNull() || entry.pendingInRound ||
+            (now - entry.triggerReference) < System::Clock::Milliseconds32(PAFTP_TRIGGERED_RETRANS_INTERVAL_MS))
+        {
+            continue;
+        }
+        entry.pendingInRound   = true;
+        entry.pendingTriggered = true;
+        any                    = true;
+    }
+    VerifyOrReturn(any);
+
+    CHIP_ERROR err = StartRetransTimer();
+    if (err == CHIP_NO_ERROR)
+    {
+        err = DriveSending();
+    }
+    if (err != CHIP_NO_ERROR)
+    {
+        DoClose(kWiFiPAFCloseFlag_AbortTransmission, err);
+    }
+}
+
+CHIP_ERROR WiFiPAFEndPoint::ResendHandshakeResponse()
+{
+    mConnStateFlags.Clear(ConnectionStateFlag::kHandshakeRspResendPending);
+    VerifyOrReturnError(!mHandshakeBuf.IsNull() && !mConnStateFlags.Has(ConnectionStateFlag::kRxNonHandshakeSeen), CHIP_NO_ERROR);
+    if (SendWrite(mHandshakeBuf.Retain(), "hs-rsp-re") != CHIP_NO_ERROR)
+    {
+        ChipLogError(WiFiPAF, "PAFTP tx hs-rsp-re refused by the platform");
+        return CHIP_NO_ERROR;
+    }
+    if (mConnStateFlags.Has(ConnectionStateFlag::kOperationInFlight))
+    {
+        mConnStateFlags.Set(ConnectionStateFlag::kHandshakeRetransInFlight);
+    }
+    return CHIP_NO_ERROR;
+}
+
+void WiFiPAFEndPoint::StopV5Timers()
+{
+    StopRetransTimer();
+    StopHandshakeRetransTimer();
+}
+
+uint32_t WiFiPAFEndPoint::RetransmissionIntervalMs() const
+{
+    const uint32_t base = mPafTP.IsFreeAck() ? PAFTP_FREE_ACK_RETRANS_INTERVAL_MS : PAFTP_RETRANS_INTERVAL_MS;
+    // Random factor 1.0 to 1.25, as in ReliableMessageMgr::GetBackoff.
+    return static_cast<uint32_t>((static_cast<uint64_t>(base) * (1024u + Crypto::GetRandU8())) / 1024u);
 }
 
 CHIP_ERROR WiFiPAFEndPoint::RxPacketProcess(PacketBufferHandle && data)
@@ -1056,6 +1504,14 @@ CHIP_ERROR WiFiPAFEndPoint::RxPacketProcess(PacketBufferHandle && data)
     SuccessOrExit(err);
     if (rx_flags.Has(WiFiPAFTP::HeaderFlags::kHankshake))
     {
+        if (mRole == kWiFiPafRole_Publisher && !mHandshakeBuf.IsNull() &&
+            !mConnStateFlags.Has(ConnectionStateFlag::kRxNonHandshakeSeen))
+        {
+            ChipLogProgress(WiFiPAF, "PAFTP rx repeated handshake request, answering again");
+            mConnStateFlags.Set(ConnectionStateFlag::kHandshakeRspResendPending);
+            err = DriveSending();
+            ExitNow();
+        }
         ChipLogDebugWiFiPAFEndPoint(WiFiPAF, "Unexpected handshake packet => drop");
         ExitNow();
     }
@@ -1074,8 +1530,8 @@ CHIP_ERROR WiFiPAFEndPoint::RxPacketProcess(PacketBufferHandle && data)
     mLocalReceiveWindowSize = static_cast<SequenceNumber_t>(mLocalReceiveWindowSize - 1);
     ChipLogDebugWiFiPAFEndPoint(WiFiPAF, "decremented local rx window, new size = %u", mLocalReceiveWindowSize);
 
-    // Respond to received ack, if any.
-    if (didReceiveAck)
+    // Respond to received ack, if any. Version 5 has applied it already, in ReceiveV5().
+    if (didReceiveAck && !IsV5())
     {
         ChipLogDebugWiFiPAFEndPoint(WiFiPAF, "got paftp ack = %u", receivedAck);
 
@@ -1171,14 +1627,33 @@ exit:
     return err;
 }
 
-CHIP_ERROR WiFiPAFEndPoint::SendWrite(PacketBufferHandle && buf)
+CHIP_ERROR WiFiPAFEndPoint::SendWrite(PacketBufferHandle && buf, const char * txKind)
 {
     mConnStateFlags.Set(ConnectionStateFlag::kOperationInFlight);
 
     ChipLogDebugBufferWiFiPAFEndPoint(WiFiPAF, buf);
+    LogPaftpPacket("tx", txKind, buf);
     Encoding::LittleEndian::Reader reader(buf->Start(), buf->DataLength());
     TEMPORARY_RETURN_IGNORED DebugPktAckSn(PktDirect_t::kTx, reader, buf->Start());
-    return mWiFiPafLayer->mWiFiPAFTransport->WiFiPAFMessageSend(mSessionInfo, std::move(buf));
+    CHIP_ERROR err = mWiFiPafLayer->mWiFiPAFTransport->WiFiPAFMessageSend(mSessionInfo, std::move(buf));
+    if (err != CHIP_NO_ERROR)
+    {
+        // No confirmation follows a refused send.
+        mConnStateFlags.Clear(ConnectionStateFlag::kOperationInFlight);
+    }
+    return err;
+}
+
+CHIP_ERROR WiFiPAFEndPoint::SendStoredPacket(PacketBufferHandle && buf, const char * txKind)
+{
+    CHIP_ERROR err = SendWrite(std::move(buf), txKind);
+    if (err != CHIP_NO_ERROR && IsV5())
+    {
+        // Version 5: the packet is in the retransmission store, so a refused send is a lost packet.
+        ChipLogError(WiFiPAF, "PAFTP tx %s refused by the platform: %" CHIP_ERROR_FORMAT ", treated as lost", txKind, err.Format());
+        return CHIP_NO_ERROR;
+    }
+    return err;
 }
 
 CHIP_ERROR WiFiPAFEndPoint::StartConnectTimer()
@@ -1205,8 +1680,9 @@ CHIP_ERROR WiFiPAFEndPoint::StartAckReceivedTimer()
 {
     if (!mTimerStateFlags.Has(TimerStateFlag::kAckReceivedTimerRunning))
     {
-        const CHIP_ERROR timerErr = mWiFiPafLayer->mSystemLayer->StartTimer(System::Clock::Milliseconds32(PAFTP_ACK_TIMEOUT_MS),
-                                                                            HandleAckReceivedTimeout, this);
+        const uint32_t timeoutMs = IsV5() ? PAFTP_ACK_TIMEOUT_V5_MS : PAFTP_ACK_TIMEOUT_MS;
+        const CHIP_ERROR timerErr =
+            mWiFiPafLayer->mSystemLayer->StartTimer(System::Clock::Milliseconds32(timeoutMs), HandleAckReceivedTimeout, this);
         ReturnErrorOnFailure(timerErr);
 
         mTimerStateFlags.Set(TimerStateFlag::kAckReceivedTimerRunning);
@@ -1229,8 +1705,9 @@ CHIP_ERROR WiFiPAFEndPoint::StartSendAckTimer()
     if (!mTimerStateFlags.Has(TimerStateFlag::kSendAckTimerRunning))
     {
         ChipLogDebugWiFiPAFEndPoint(WiFiPAF, "starting new SendAckTimer");
-        const CHIP_ERROR timerErr = mWiFiPafLayer->mSystemLayer->StartTimer(
-            System::Clock::Milliseconds32(WIFIPAF_ACK_SEND_TIMEOUT_MS), HandleSendAckTimeout, this);
+        const uint32_t timeoutMs = IsV5() ? PAFTP_SEND_ACK_TIMEOUT_V5_MS : WIFIPAF_ACK_SEND_TIMEOUT_MS;
+        const CHIP_ERROR timerErr =
+            mWiFiPafLayer->mSystemLayer->StartTimer(System::Clock::Milliseconds32(timeoutMs), HandleSendAckTimeout, this);
         ReturnErrorOnFailure(timerErr);
 
         mTimerStateFlags.Set(TimerStateFlag::kSendAckTimerRunning);
@@ -1241,7 +1718,11 @@ CHIP_ERROR WiFiPAFEndPoint::StartSendAckTimer()
 
 CHIP_ERROR WiFiPAFEndPoint::StartWaitResourceTimer()
 {
-    mResourceWaitCount++;
+    // Version 5 counts once per wait period: retransmissions call this again while the timer runs.
+    if (!IsV5() || !mTimerStateFlags.Has(TimerStateFlag::kWaitResTimerRunning))
+    {
+        mResourceWaitCount++;
+    }
     if (mResourceWaitCount >= WIFIPAF_MAX_RESOURCE_BLOCK_COUNT)
     {
         ChipLogError(WiFiPAF, "Network resource has been unavailable for a long time");
@@ -1293,6 +1774,89 @@ void WiFiPAFEndPoint::StopWaitResourceTimer()
     // Cancel any existing wait-resource timer.
     mWiFiPafLayer->mSystemLayer->CancelTimer(HandleWaitResourceTimeout, this);
     mTimerStateFlags.Clear(TimerStateFlag::kWaitResTimerRunning);
+}
+
+CHIP_ERROR WiFiPAFEndPoint::StartRetransTimer()
+{
+    StopRetransTimer();
+    ReturnErrorOnFailure(mWiFiPafLayer->mSystemLayer->StartTimer(System::Clock::Milliseconds32(RetransmissionIntervalMs()),
+                                                                 HandleRetransTimeout, this));
+    mTimerStateFlags.Set(TimerStateFlag::kRetransTimerRunning);
+    return CHIP_NO_ERROR;
+}
+
+void WiFiPAFEndPoint::StopRetransTimer()
+{
+    mWiFiPafLayer->mSystemLayer->CancelTimer(HandleRetransTimeout, this);
+    mTimerStateFlags.Clear(TimerStateFlag::kRetransTimerRunning);
+}
+
+CHIP_ERROR WiFiPAFEndPoint::StartHandshakeRetransTimer()
+{
+    const uint32_t intervalMs =
+        static_cast<uint32_t>((static_cast<uint64_t>(PAFTP_HANDSHAKE_RETRANS_INTERVAL_MS) * (1024u + Crypto::GetRandU8())) / 1024u);
+    ReturnErrorOnFailure(
+        mWiFiPafLayer->mSystemLayer->StartTimer(System::Clock::Milliseconds32(intervalMs), HandleHandshakeRetransTimeout, this));
+    mTimerStateFlags.Set(TimerStateFlag::kHandshakeRetransTimerRunning);
+    return CHIP_NO_ERROR;
+}
+
+void WiFiPAFEndPoint::StopHandshakeRetransTimer()
+{
+    mWiFiPafLayer->mSystemLayer->CancelTimer(HandleHandshakeRetransTimeout, this);
+    mTimerStateFlags.Clear(TimerStateFlag::kHandshakeRetransTimerRunning);
+}
+
+void WiFiPAFEndPoint::HandleRetransTimeout(chip::System::Layer * systemLayer, void * appState)
+{
+    WiFiPAFEndPoint * ep = static_cast<WiFiPAFEndPoint *>(appState);
+    VerifyOrReturn(ep->mTimerStateFlags.Has(TimerStateFlag::kRetransTimerRunning));
+    ep->mTimerStateFlags.Clear(TimerStateFlag::kRetransTimerRunning);
+
+    bool any = false;
+    for (auto & entry : ep->mRetrans)
+    {
+        if (!entry.buf.IsNull())
+        {
+            entry.pendingInRound = true;
+            any                  = true;
+        }
+    }
+    VerifyOrReturn(any);
+
+    ChipLogProgress(WiFiPAF, "PAFTP retransmission timer expired");
+    CHIP_ERROR err = ep->StartRetransTimer();
+    if (err == CHIP_NO_ERROR)
+    {
+        err = ep->DriveSending();
+    }
+    if (err != CHIP_NO_ERROR)
+    {
+        ep->DoClose(kWiFiPAFCloseFlag_AbortTransmission, err);
+    }
+}
+
+void WiFiPAFEndPoint::HandleHandshakeRetransTimeout(chip::System::Layer * systemLayer, void * appState)
+{
+    WiFiPAFEndPoint * ep = static_cast<WiFiPAFEndPoint *>(appState);
+    VerifyOrReturn(ep->mTimerStateFlags.Has(TimerStateFlag::kHandshakeRetransTimerRunning));
+    ep->mTimerStateFlags.Clear(TimerStateFlag::kHandshakeRetransTimerRunning);
+    VerifyOrReturn(ep->mState == kState_Connecting && !ep->mHandshakeBuf.IsNull());
+
+    // Skip this interval if the previous send is not confirmed yet or the radio is busy.
+    if (!ep->mConnStateFlags.Has(ConnectionStateFlag::kOperationInFlight) &&
+        ep->mWiFiPafLayer->mWiFiPAFTransport->WiFiPAFResourceAvailable())
+    {
+        if (ep->SendWrite(ep->mHandshakeBuf.Retain(), "hs-req-re") != CHIP_NO_ERROR)
+        {
+            ChipLogError(WiFiPAF, "PAFTP tx hs-req-re refused by the platform");
+        }
+        else if (ep->mConnStateFlags.Has(ConnectionStateFlag::kOperationInFlight))
+        {
+            ep->mConnStateFlags.Set(ConnectionStateFlag::kHandshakeRetransInFlight);
+        }
+    }
+    LogErrorOnFailure(ep->StartHandshakeRetransTimer());
 }
 
 void WiFiPAFEndPoint::HandleConnectTimeout(chip::System::Layer * systemLayer, void * appState)
@@ -1379,8 +1943,10 @@ void WiFiPAFEndPoint::ClearAll()
     // mWiFiPafLayer == nullptr). The endpoint owns ref-counted PacketBufferHandles (mSendQueue,
     // mAckToSend, ReorderQueue and buffers inside mPafTP); release those explicitly, then reset
     // the trivially-copyable state. Any owning member added here later must be released too.
-    mSendQueue = nullptr;
-    mAckToSend = nullptr;
+    mSendQueue    = nullptr;
+    mAckToSend    = nullptr;
+    mHandshakeBuf = nullptr;
+    ClearRetransmission();
     for (auto & queued : ReorderQueue)
     {
         queued = nullptr;

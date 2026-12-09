@@ -18,6 +18,7 @@
  */
 
 #include <algorithm>
+#include <cstdlib>
 #include <mutex>
 
 #include <stdint.h>
@@ -543,6 +544,22 @@ CHIP_ERROR ConnectivityManagerImpl::_WiFiPAFSubscribe(const uint16_t & connDiscr
     g_variant_builder_add(&builder, "{sv}", "srv_name", g_variant_new_string(srv_name));
     g_variant_builder_add(&builder, "{sv}", "srv_proto_type", g_variant_new_byte(srv_proto_type));
     g_variant_builder_add(&builder, "{sv}", "active", g_variant_new_boolean(is_active));
+    // PAFTP prototype: CHIP_PAF_SUBSCRIBE_QUERY_PERIOD_MS sets how often the Subscribe repeats (hostap default 100 ms).
+    const char * queryPeriodText = getenv("CHIP_PAF_SUBSCRIBE_QUERY_PERIOD_MS");
+    if (queryPeriodText != nullptr)
+    {
+        char * end                        = nullptr;
+        const unsigned long queryPeriodMs = strtoul(queryPeriodText, &end, 10);
+        if (end == queryPeriodText || *end != '\0' || queryPeriodMs == 0 || queryPeriodMs > UINT32_MAX)
+        {
+            ChipLogError(DeviceLayer, "WiFi-PAF: PAFTP prototype: ignoring CHIP_PAF_SUBSCRIBE_QUERY_PERIOD_MS=%s", queryPeriodText);
+        }
+        else
+        {
+            g_variant_builder_add(&builder, "{sv}", "query_period", g_variant_new_uint32(static_cast<uint32_t>(queryPeriodMs)));
+            ChipLogProgress(DeviceLayer, "WiFi-PAF: PAFTP prototype: Subscribe query_period %lu ms", queryPeriodMs);
+        }
+    }
     g_variant_builder_add(&builder, "{sv}", "ttl", g_variant_new_uint16(ttl));
     g_variant_builder_add(&builder, "{sv}", "freq", g_variant_new_uint16(freq));
     g_variant_builder_add(&builder, "{sv}", "ssi", ssi_array_variant);

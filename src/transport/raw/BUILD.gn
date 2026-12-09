@@ -35,6 +35,8 @@ static_library("raw") {
     "Tuple.h",
     "UDP.cpp",
     "UDP.h",
+    "WiFiPAFSessionTimeout.cpp",
+    "WiFiPAFSessionTimeout.h",
   ]
 
   if (chip_inet_config_enable_tcp_endpoint) {
