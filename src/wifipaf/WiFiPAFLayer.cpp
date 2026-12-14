@@ -241,7 +241,6 @@ CHIP_ERROR WiFiPAFLayer::Init(chip::System::Layer * systemLayer)
     mSystemLayer = systemLayer;
     memset(&sWiFiPAFEndPointPool, 0, sizeof(sWiFiPAFEndPointPool));
     ChipLogProgress(WiFiPAF, "WiFiPAF: WiFiPAFLayer::Init()");
-    (void) GetProtoMode();
     (void) GetFault();
     return CHIP_NO_ERROR;
 }
@@ -524,59 +523,29 @@ WiFiPAFLayer::GetHighestSupportedProtocolVersion(const PAFTransportCapabilitiesR
 }
 
 namespace {
-bool sProtoModeSet        = false;
-PaftpProtoMode sProtoMode = PaftpProtoMode::kV4;
+bool sVersion5Supported = true;
 } // namespace
 
-PaftpProtoMode WiFiPAFLayer::GetProtoMode()
+void WiFiPAFLayer::SetVersion5SupportedForTest(bool supported)
 {
-    if (!sProtoModeSet)
-    {
-        sProtoModeSet         = true;
-        const char * modeText = getenv("CHIP_PAFTP_PROTO_MODE");
-        // Mode 3 (free acks) is accepted once it is built; until then a run labelled mode 3 would measure mode 2.
-        if (modeText != nullptr && modeText[0] >= '0' && modeText[0] <= '2' && modeText[1] == '\0')
-        {
-            sProtoMode = static_cast<PaftpProtoMode>(modeText[0] - '0');
-        }
-        else if (modeText != nullptr)
-        {
-            ChipLogError(WiFiPAF, "PAFTP prototype: ignoring CHIP_PAFTP_PROTO_MODE=%s, using mode 0", modeText);
-        }
-        ChipLogProgress(WiFiPAF, "PAFTP prototype: protocol mode %u", to_underlying(sProtoMode));
-    }
-    return sProtoMode;
+    sVersion5Supported = supported;
 }
 
-void WiFiPAFLayer::SetProtoMode(PaftpProtoMode mode)
+size_t WiFiPAFLayer::GetSupportedProtocolVersions(uint8_t (&versions)[kMaxPaftpSupportedVersions])
 {
-    sProtoModeSet = true;
-    sProtoMode    = mode;
-}
-
-size_t WiFiPAFLayer::GetSupportedProtocolVersions(uint8_t (&versions)[kMaxPaftpModeVersions])
-{
-    switch (GetProtoMode())
+    if (!sVersion5Supported)
     {
-    case PaftpProtoMode::kV5Timer:
-    case PaftpProtoMode::kV5Triggered:
-        versions[0] = kWiFiPAFTransportProtocolVersion_V5;
-        versions[1] = kWiFiPAFTransportProtocolVersion_V1;
-        return 2;
-    case PaftpProtoMode::kFreeAck:
-        versions[0] = kWiFiPAFTransportProtocolVersion_V6FreeAck;
-        versions[1] = kWiFiPAFTransportProtocolVersion_V1;
-        return 2;
-    case PaftpProtoMode::kV4:
-    default:
         versions[0] = kWiFiPAFTransportProtocolVersion_V1;
         return 1;
     }
+    versions[0] = kWiFiPAFTransportProtocolVersion_V5;
+    versions[1] = kWiFiPAFTransportProtocolVersion_V1;
+    return 2;
 }
 
 bool WiFiPAFLayer::IsSupportedProtocolVersion(uint8_t version)
 {
-    uint8_t versions[kMaxPaftpModeVersions];
+    uint8_t versions[kMaxPaftpSupportedVersions];
     const size_t count = GetSupportedProtocolVersions(versions);
     for (size_t i = 0; i < count; i++)
     {

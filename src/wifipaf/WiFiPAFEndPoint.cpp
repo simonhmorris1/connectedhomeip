@@ -131,9 +131,9 @@ CHIP_ERROR WiFiPAFEndPoint::StartConnect()
     CHIP_ERROR err = CHIP_NO_ERROR;
     PAFTransportCapabilitiesRequestMessage req;
     PacketBufferHandle buf;
-    uint8_t versions[kMaxPaftpModeVersions];
+    uint8_t versions[kMaxPaftpSupportedVersions];
     const size_t numVersions = WiFiPAFLayer::GetSupportedProtocolVersions(versions);
-    static_assert(kMaxPaftpModeVersions <= NUM_PAFTP_SUPPORTED_PROTOCOL_VERSIONS, "Incompatible protocol versions");
+    static_assert(kMaxPaftpSupportedVersions <= NUM_PAFTP_SUPPORTED_PROTOCOL_VERSIONS, "Incompatible protocol versions");
 
     // Ensure we're in the correct state.
     VerifyOrExit(mState == kState_Ready, err = CHIP_ERROR_INCORRECT_STATE);
@@ -169,7 +169,7 @@ CHIP_ERROR WiFiPAFEndPoint::StartConnect()
     SuccessOrExit(err);
 
     // A Commissioner that supports version 5 retransmits its request until a response arrives.
-    if (WiFiPAFLayer::GetProtoMode() != PaftpProtoMode::kV4)
+    if (WiFiPAFLayer::IsSupportedProtocolVersion(kWiFiPAFTransportProtocolVersion_V5))
     {
         mHandshakeBuf = PacketBufferHandle::NewWithData(buf->Start(), buf->DataLength());
         if (!mHandshakeBuf.IsNull())
@@ -896,7 +896,7 @@ CHIP_ERROR WiFiPAFEndPoint::HandleCapabilitiesRequestReceived(PacketBufferHandle
     SuccessOrExit(err);
 
     // A device that supports version 5 answers a repeated request again, until another packet arrives.
-    if (WiFiPAFLayer::GetProtoMode() != PaftpProtoMode::kV4)
+    if (WiFiPAFLayer::IsSupportedProtocolVersion(kWiFiPAFTransportProtocolVersion_V5))
     {
         mHandshakeBuf = PacketBufferHandle::NewWithData(responseBuf->Start(), responseBuf->DataLength());
     }
@@ -921,8 +921,7 @@ CHIP_ERROR WiFiPAFEndPoint::HandleCapabilitiesResponseReceived(PacketBufferHandl
 
     VerifyOrReturnError(resp.mFragmentSize >= WiFiPAFTP::sMinFragmentSize, WIFIPAF_ERROR_INVALID_FRAGMENT_SIZE);
 
-    ChipLogProgress(WiFiPAF, "Publisher chose PAFTP version %d; subscriber protocol mode %u", resp.mSelectedProtocolVersion,
-                    to_underlying(WiFiPAFLayer::GetProtoMode()));
+    ChipLogProgress(WiFiPAF, "Publisher chose PAFTP version %d", resp.mSelectedProtocolVersion);
 
     StopHandshakeRetransTimer();
     mHandshakeBuf = nullptr;
@@ -1396,11 +1395,7 @@ CHIP_ERROR WiFiPAFEndPoint::SendNextRetransmission()
 
 void WiFiPAFEndPoint::TriggerRetransmission()
 {
-    const PaftpProtoMode mode = WiFiPAFLayer::GetProtoMode();
-    if (!IsV5() || (mode != PaftpProtoMode::kV5Triggered && mode != PaftpProtoMode::kFreeAck))
-    {
-        return;
-    }
+    VerifyOrReturn(IsV5());
     const System::Clock::Timestamp now = System::SystemClock().GetMonotonicTimestamp();
     bool any                           = false;
     for (auto & entry : mRetrans)
@@ -1451,9 +1446,8 @@ void WiFiPAFEndPoint::StopV5Timers()
 
 uint32_t WiFiPAFEndPoint::RetransmissionIntervalMs() const
 {
-    const uint32_t base = mPafTP.IsFreeAck() ? PAFTP_FREE_ACK_RETRANS_INTERVAL_MS : PAFTP_RETRANS_INTERVAL_MS;
     // Random factor 1.0 to 1.25, as in ReliableMessageMgr::GetBackoff.
-    return static_cast<uint32_t>((static_cast<uint64_t>(base) * (1024u + Crypto::GetRandU8())) / 1024u);
+    return static_cast<uint32_t>((static_cast<uint64_t>(PAFTP_RETRANS_INTERVAL_MS) * (1024u + Crypto::GetRandU8())) / 1024u);
 }
 
 CHIP_ERROR WiFiPAFEndPoint::RxPacketProcess(PacketBufferHandle && data)

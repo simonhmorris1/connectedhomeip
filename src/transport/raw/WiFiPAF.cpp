@@ -41,8 +41,7 @@ CHIP_ERROR WiFiPAFBase::Init(const WiFiPAFListenParameters & param)
     mWiFiPAFLayer = DeviceLayer::ConnectivityMgr().GetWiFiPAF();
     SetWiFiPAFLayerTransportToSelf();
     mWiFiPAFLayer->SetWiFiPAFState(State::kInitialized);
-    SetWiFiPAFSessionAckTimeout(
-        System::Clock::Milliseconds32(WiFiPAFLayer::GetProtoMode() == PaftpProtoMode::kV4 ? 0 : PAFTP_ACK_TIMEOUT_V5_MS));
+    SetWiFiPAFSessionAckTimeout(System::Clock::Milliseconds32(PAFTP_ACK_TIMEOUT_V5_MS));
     return CHIP_NO_ERROR;
 }
 

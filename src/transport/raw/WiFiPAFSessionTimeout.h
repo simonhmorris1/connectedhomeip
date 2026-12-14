@@ -23,10 +23,9 @@ namespace chip {
 namespace Transport {
 
 /**
- * PAFTP prototype: how long the session layer waits for PAFTP to deliver a message sent over Wi-Fi PAF. The session
- * layer adds it to its response timeouts, as it adds BTP_ACK_TIMEOUT_MS for BLE. The default, zero, adds nothing,
- * as on master. WiFiPAFBase::Init() sets it from the PAFTP protocol mode, because a version 5 peer retransmits a lost
- * packet only after 3 seconds, later than the 2 seconds PASE waits otherwise.
+ * How long the session layer waits for PAFTP to deliver a message sent over Wi-Fi PAF. The session layer adds it to
+ * its response timeouts, as it adds BTP_ACK_TIMEOUT_MS for BLE. It is zero until WiFiPAFBase::Init() sets it, because
+ * a version 5 peer retransmits a lost packet only after 3 seconds, later than the 2 seconds PASE waits otherwise.
  */
 System::Clock::Milliseconds32 GetWiFiPAFSessionAckTimeout();
 void SetWiFiPAFSessionAckTimeout(System::Clock::Milliseconds32 timeout);

@@ -109,10 +109,8 @@ public:
     /// Sets the negotiated PAFTP protocol version. Version 4 behaviour is the default.
     void SetProtocolVersion(uint8_t version) { mProtoVersion = version; }
     uint8_t GetProtocolVersion() const { return mProtoVersion; }
-    /// True when version 5 rules apply (version 5, and the prototype's version 6).
+    /// True when version 5 rules apply.
     bool IsV5() const { return mProtoVersion >= 5; }
-    /// True for the prototype's version 6: unnumbered stand-alone acks.
-    bool IsFreeAck() const { return mProtoVersion == 6; }
     /// Version 5: true once a packet bearing or implying a sequence number has been received in order,
     /// from when on every new packet carries the Ack Number field.
     bool HasRxInOrder() const { return mHasRxInOrder; }

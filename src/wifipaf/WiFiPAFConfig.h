@@ -145,7 +145,7 @@ static_assert(
 #endif // PAFTP_CONN_IDLE_TIMEOUT_MS
 
 /*
- * PAFTP version 5 constants (spec PR #13765, provisional) and prototype-only constants for version 6.
+ * PAFTP version 5 constants (spec PR #13765, provisional).
  */
 #ifndef PAFTP_ACK_TIMEOUT_V5_MS
 #define PAFTP_ACK_TIMEOUT_V5_MS 30000
@@ -166,13 +166,6 @@ static_assert(PAF_MAX_RECEIVE_WINDOW_SIZE <= PAFTP_V5_MAX_WINDOW_SIZE, "PAF_MAX_
 #endif
 #ifndef PAFTP_TRIGGERED_RETRANS_INTERVAL_MS
 #define PAFTP_TRIGGERED_RETRANS_INTERVAL_MS 500
-#endif
-// Version 6 (prototype): retransmission interval and the wait for a piggyback before an immediate ack.
-#ifndef PAFTP_FREE_ACK_RETRANS_INTERVAL_MS
-#define PAFTP_FREE_ACK_RETRANS_INTERVAL_MS 1000
-#endif
-#ifndef PAFTP_FREE_ACK_PIGGYBACK_WAIT_MS
-#define PAFTP_FREE_ACK_PIGGYBACK_WAIT_MS 20
 #endif
 
 /*

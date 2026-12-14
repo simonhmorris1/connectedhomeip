@@ -39,10 +39,9 @@ namespace WiFiPAF {
  */
 #define NUM_PAFTP_SUPPORTED_PROTOCOL_VERSIONS 8
 
-// Version(s) of the CHIP PAF Transport Protocol that this stack supports in protocol mode kV4.
-// Other modes use the explicit sets of WiFiPAFLayer::GetSupportedProtocolVersions().
+// Versions of the CHIP PAF Transport Protocol that this stack supports.
 #define CHIP_PAF_TRANSPORT_PROTOCOL_MIN_SUPPORTED_VERSION kWiFiPAFTransportProtocolVersion_V1
-#define CHIP_PAF_TRANSPORT_PROTOCOL_MAX_SUPPORTED_VERSION kWiFiPAFTransportProtocolVersion_V1
+#define CHIP_PAF_TRANSPORT_PROTOCOL_MAX_SUPPORTED_VERSION kWiFiPAFTransportProtocolVersion_V5
 
 /// Enum defining versions of CHIP over PAF transport protocol.
 typedef enum
@@ -50,25 +49,10 @@ typedef enum
     kWiFiPAFTransportProtocolVersion_None = 0,
     kWiFiPAFTransportProtocolVersion_V1   = 4, // PAFTP as defined by CHIP v1.5
     kWiFiPAFTransportProtocolVersion_V5   = 5, // PAFTP with packet retransmission (spec PR #13765, provisional)
-    // Prototype only, never sent outside test rigs: version 5 with unnumbered ("free") stand-alone acks.
-    kWiFiPAFTransportProtocolVersion_V6FreeAck = 6,
 } WiFiPAFTransportProtocolVersion;
 
-/**
- * PAFTP prototype protocol mode, chosen at run time by the environment variable CHIP_PAFTP_PROTO_MODE (0-3,
- * default 0). Prototype only: it selects which protocol variant a rig run measures. Both peers of a run use
- * the same mode.
- */
-enum class PaftpProtoMode : uint8_t
-{
-    kV4          = 0, ///< Version 4 only, as on master.
-    kV5Timer     = 1, ///< Versions 5 and 4; retransmission timer only.
-    kV5Triggered = 2, ///< Versions 5 and 4; retransmission timer plus retransmission triggered by a received packet.
-    kFreeAck     = 3, ///< Versions 6 and 4; version 6 = version 5 with free, immediate stand-alone acks.
-};
-
-/// Largest number of versions a protocol mode supports.
-inline constexpr size_t kMaxPaftpModeVersions = 2;
+/// Largest number of PAFTP versions this stack supports.
+inline constexpr size_t kMaxPaftpSupportedVersions = 2;
 
 inline constexpr size_t kCapabilitiesRequestMagicnumLength          = 2;
 inline constexpr size_t kCapabilitiesRequestL2capMtuLength          = 2;
@@ -231,13 +215,9 @@ public:
     static WiFiPAFTransportProtocolVersion
     GetHighestSupportedProtocolVersion(const PAFTransportCapabilitiesRequestMessage & reqMsg);
 
-    /// The protocol mode, read once from CHIP_PAFTP_PROTO_MODE unless SetProtoMode() was called first.
-    static PaftpProtoMode GetProtoMode();
-    /// Overrides the protocol mode, for unit tests. Affects endpoints initialised afterwards.
-    static void SetProtoMode(PaftpProtoMode mode);
-    /// Writes the versions the current mode supports, highest first, and returns how many there are.
-    static size_t GetSupportedProtocolVersions(uint8_t (&versions)[kMaxPaftpModeVersions]);
-    /// True if the current mode supports @p version.
+    /// Writes the versions this stack supports, highest first, and returns how many there are.
+    static size_t GetSupportedProtocolVersions(uint8_t (&versions)[kMaxPaftpSupportedVersions]);
+    /// True if this stack supports @p version.
     static bool IsSupportedProtocolVersion(uint8_t version);
 
     /// Prototype fault injection on a Commissionable Device, read once from CHIP_PAFTP_FAULT: "hsreq" drops the first
@@ -264,6 +244,11 @@ public:
      *  RmPafSession since it uses the endpoint's own mSessionInfo, not
      *  mPafInfoVect. */
     void CloseEndPoint(WiFiPAFSession & SessionInfo);
+
+protected:
+    /// For unit tests: false makes this stack support version 4 only, as a peer built before version 5 does.
+    /// Affects endpoints initialised afterwards. Version 5 is supported by default.
+    static void SetVersion5SupportedForTest(bool supported);
 
 private:
     void InitialPafInfo();
